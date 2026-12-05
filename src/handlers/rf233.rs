@@ -132,9 +132,9 @@ pub unsafe fn rf233_send(_ptr: u32, _len: u32) -> u32 {
     #[cfg(feature = "dbg_prints")]
     {
         let len = (_len & 0xff) as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(_len);
-        ptr::copy_nonoverlapping(_ptr as *const u8, buf.as_mut_ptr(), _len);
-        buf.set_len(_len);
+        let mut buf: Vec<u8> = Vec::with_capacity(_len as usize);
+        ptr::copy_nonoverlapping(_ptr as *const u8, buf.as_mut_ptr(), _len as usize);
+        buf.set_len(_len as usize);
         println!("[<] TX frame: {:x?}", buf);
     }
     0
