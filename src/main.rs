@@ -408,7 +408,7 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
                 &mut state,
                 &mut restarting_mgr,
             )?,
-            Duration::new(5, 0),
+            Duration::from_millis(std::env::var("SF_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000)),
         );
 
         println!("[*] STARTING FUZZER");
