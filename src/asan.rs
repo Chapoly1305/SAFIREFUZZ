@@ -1,0 +1,845 @@
+//! Shadow-memory redzone sanitizer ("ASan for rehosted MCU firmware").
+//!
+//! Design (borrowed, not invented):
+//! * shadow memory and report format follow AddressSanitizer (LLVM compiler-rt);
+//! * every load/store the rewriter emits gets an inline check in front of it, the same way
+//!   QASan / Valgrind Memcheck put a check helper on every guest access;
+//! * heap redzones come from the firmware's *own* pool allocator, as in Frankenstein's pool
+//!   sanitizer: alloc/free are hooked, the allocator's metadata is walked after every call and
+//!   the shadow is rebuilt from it, so the memory layout is exactly the device's. Block headers
+//!   and free memory are poisoned; an allocated block is accessible only up to the size the
+//!   caller requested;
+//! * memcpy/memset/memmove are intercepted at their entry (checked as one range, reported at
+//!   the caller) and their bodies are not instrumented, like ASan's interceptors;
+//! * `halt_on_error=0` behaviour is the default: a violation is recorded and execution goes on,
+//!   so an early benign over-read does not hide a later overwrite; the run is reported as a crash
+//!   when it ends.
+//!
+//! Shadow granularity is 1:1 (one shadow byte per RAM byte), not ASan's 8:1: MCU RAM is small
+//! (64 KB on nRF52832) and pool blocks are only 4-byte aligned, so an 8-byte granule could not
+//! separate a block header from the first user bytes. Shadow value 0 = addressable, anything
+//! else = poisoned with the kind below.
+//!
+//! Fast path (Thumb, in the rewritten-code area): address outside RAM -> ok; size <= 4 and the
+//! shadow of the first and last byte are 0 -> ok. Everything else goes to `slow_check` in Rust,
+//! which checks every byte. Not covered: the stack (no frame layout in a binary; firmware stack
+//! protector stays the oracle), accesses with SP or PC as base register, VLDM/VSTM, intra-object
+//! overflows of global structs.
+#![allow(dead_code)]
+
+use capstone::arch::arm::{ArmInsn, ArmOperandType, ArmShift};
+use capstone::prelude::*;
+use core::arch::asm;
+use core::ptr;
+use std::collections::{BTreeMap, BTreeSet};
+
+// ---- shadow kinds -------------------------------------------------------------------------
+pub const K_OK: u8 = 0;
+/// harness-declared soft region (e.g. RX buffer bytes past the declared frame length):
+/// reported and fed back as coverage, but not a crash unless `SF_ASAN_SOFT_CRASH=1`
+pub const K_SOFT: u8 = 0xf8;
+/// harness-declared hard redzone (e.g. past the end of a fixed buffer)
+pub const K_REDZONE: u8 = 0xf9;
+/// allocator metadata: pool control block and every block header {size, next}
+pub const K_HEADER: u8 = 0xfa;
+/// free pool memory
+pub const K_FREE: u8 = 0xfb;
+/// bytes of an allocated block past the size the caller requested
+pub const K_TAIL: u8 = 0xfc;
+
+pub fn kind_name(k: u8) -> &'static str {
+    match k {
+        K_SOFT => "soft-redzone",
+        K_REDZONE => "redzone",
+        K_HEADER => "pool-header",
+        K_FREE => "pool-free",
+        K_TAIL => "pool-alloc-tail",
+        _ => "unknown",
+    }
+}
+
+// ---- configuration (filled by the harness in `set_hooks`) ---------------------------------
+
+/// One pool allocator family ("nrf_mem"-style first-fit pool). Offsets are into the pool
+/// control block, which sits at the pool base. Blocks are `{u32 size incl. header, u32 next}`
+/// followed by the user bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolAllocator {
+    /// alloc(pool, n) entry: r0 = pool, r1 = requested size
+    pub alloc_entry: u32,
+    /// an instruction reached on every alloc return path with r0 = returned pointer
+    pub alloc_exit: u32,
+    /// free(pool, ptr) entry: r0 = pool, r1 = ptr
+    pub free_entry: u32,
+    /// an instruction reached on every free return path, after the list update
+    pub free_exit: u32,
+    /// offset of the pool size (bytes, incl. control block) in the control block
+    pub size_off: u32,
+    pub free_head_off: u32,
+    pub alloc_head_off: u32,
+    /// size of the control block; the first block starts here
+    pub ctrl_size: u32,
+}
+
+pub struct Config {
+    pub ram_base: u32,
+    pub ram_size: u32,
+    pub pools: Vec<PoolAllocator>,
+    /// memcpy-like functions (dst, src, n) incl. memmove
+    pub memcpy: Vec<u32>,
+    /// memset-like functions (dst, value, n)
+    pub memset: Vec<u32>,
+    /// [start, end) code ranges that are never instrumented (allocator bodies, intercepted
+    /// functions, harness trampolines)
+    pub skip: Vec<(u32, u32)>,
+}
+
+static mut CFG: Option<Config> = None;
+
+// ---- runtime state ------------------------------------------------------------------------
+const SHADOW_SLACK: usize = 16;
+const SHADOW_MAX: usize = 0x40000 + SHADOW_SLACK;
+pub static mut SHADOW: [u8; SHADOW_MAX] = [0; SHADOW_MAX];
+
+#[derive(Clone, Copy)]
+struct Site {
+    pc: u32,
+    size: u32,
+    write: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReportKey {
+    pc: u32,
+    kind: u8,
+    write: bool,
+}
+
+/// runtime switch (`SF_ASAN=0` disables instrumentation entirely, for overhead baselines)
+pub static mut ENABLED: bool = false;
+static mut HALT: bool = false;
+static mut VERBOSE: bool = false;
+static mut SOFT_CRASH: bool = false;
+/// `SF_ASAN_NOCOV=1`: no coverage feedback for violation sites (differential tests against an
+/// uninstrumented run compare coverage hashes)
+static mut NOCOV: bool = false;
+static mut IGNORE: BTreeSet<u32> = BTreeSet::new();
+static mut SITES: BTreeMap<u32, Site> = BTreeMap::new();
+pub static mut CHECK_FN: u32 = 0;
+
+static mut IN_ALLOC: u32 = 0;
+static mut PENDING_POOL: u32 = 0;
+static mut PENDING_REQ: u32 = 0;
+static mut PENDING_FAMILY: usize = 0;
+/// pool control block address -> allocator family index (one family per harness for now:
+/// PENDING_FAMILY stays 0)
+static mut POOLS: BTreeMap<u32, usize> = BTreeMap::new();
+/// user pointer -> requested size
+static mut REQ: BTreeMap<u32, u32> = BTreeMap::new();
+/// harness regions applied at every reset: (start, len, kind)
+static mut STATIC_REGIONS: Vec<(u32, u32, u8)> = Vec::new();
+
+static mut REPORTED: BTreeSet<ReportKey> = BTreeSet::new();
+pub static mut HARD_HITS: u32 = 0;
+pub static mut SOFT_HITS: u32 = 0;
+
+// rewrite statistics
+pub static mut N_INSTR: u32 = 0;
+pub static mut N_SKIP_SP: u32 = 0;
+pub static mut N_SKIP_PC: u32 = 0;
+pub static mut N_SKIP_OTHER: u32 = 0;
+
+fn env_on(name: &str) -> bool {
+    std::env::var(name).map(|v| v == "1").unwrap_or(false)
+}
+
+/// Called by the harness from `set_hooks` (before `engine::init` assembles anything).
+pub unsafe fn configure(cfg: Config) {
+    ENABLED = std::env::var("SF_ASAN").map(|v| v != "0").unwrap_or(true);
+    HALT = env_on("SF_ASAN_HALT");
+    VERBOSE = env_on("SF_ASAN_VERBOSE");
+    SOFT_CRASH = env_on("SF_ASAN_SOFT_CRASH");
+    NOCOV = env_on("SF_ASAN_NOCOV");
+    if let Ok(list) = std::env::var("SF_ASAN_IGNORE") {
+        for s in list.split(',') {
+            let s = s.trim().trim_start_matches("0x");
+            if let Ok(v) = u32::from_str_radix(s, 16) {
+                IGNORE.insert(v);
+            }
+        }
+    }
+    assert!(cfg.ram_size as usize + SHADOW_SLACK <= SHADOW_MAX, "asan: RAM too large for shadow");
+    if ENABLED {
+        for p in cfg.pools.iter() {
+            crate::utils::register_hook_noreturn(p.alloc_entry, alloc_entry_hook as *const fn());
+            crate::utils::register_hook_noreturn(p.alloc_exit, alloc_exit_hook as *const fn());
+            crate::utils::register_hook_noreturn(p.free_entry, free_entry_hook as *const fn());
+            crate::utils::register_hook_noreturn(p.free_exit, free_exit_hook as *const fn());
+        }
+        for &f in &cfg.memcpy {
+            crate::utils::register_hook_noreturn(f, memcpy_shim as *const fn());
+        }
+        for &f in &cfg.memset {
+            crate::utils::register_hook_noreturn(f, memset_shim as *const fn());
+        }
+    }
+    CFG = Some(cfg);
+}
+
+/// Add a region that is poisoned at every reset.
+pub unsafe fn add_static_region(start: u32, len: u32, kind: u8) {
+    STATIC_REGIONS.push((start, len, kind));
+}
+
+/// Per-execution reset; call from the harness's input-placement hook, after RAM is cleared.
+pub unsafe fn reset() {
+    if !ENABLED {
+        return;
+    }
+    let cfg = CFG.as_ref().unwrap();
+    ptr::write_bytes(SHADOW.as_mut_ptr(), 0, cfg.ram_size as usize + SHADOW_SLACK);
+    for i in 0..STATIC_REGIONS.len() {
+        let (s, l, k) = STATIC_REGIONS[i];
+        poison(s, l, k);
+    }
+    IN_ALLOC = 0;
+    POOLS.clear();
+    REQ.clear();
+    REPORTED.clear();
+    HARD_HITS = 0;
+    SOFT_HITS = 0;
+}
+
+#[inline(always)]
+unsafe fn in_ram(a: u32) -> bool {
+    let cfg = CFG.as_ref().unwrap_unchecked();
+    a.wrapping_sub(cfg.ram_base) < cfg.ram_size
+}
+
+/// Set the shadow of [start, start+len) to `kind` (clipped to RAM).
+pub unsafe fn poison(start: u32, len: u32, kind: u8) {
+    if !ENABLED {
+        return;
+    }
+    let cfg = CFG.as_ref().unwrap();
+    let lo = start.max(cfg.ram_base);
+    let hi = (start as u64 + len as u64).min(cfg.ram_base as u64 + cfg.ram_size as u64) as u32;
+    if lo < hi {
+        ptr::write_bytes(
+            SHADOW.as_mut_ptr().add((lo - cfg.ram_base) as usize),
+            kind,
+            (hi - lo) as usize,
+        );
+    }
+}
+
+pub unsafe fn unpoison(start: u32, len: u32) {
+    poison(start, len, K_OK);
+}
+
+// ---- reporting ----------------------------------------------------------------------------
+
+unsafe fn report(write: bool, addr: u32, size: u32, pc: u32, kind: u8, note: &str) {
+    if IN_ALLOC > 0 || IGNORE.contains(&pc) {
+        return;
+    }
+    let soft = kind == K_SOFT && !SOFT_CRASH;
+    if soft {
+        SOFT_HITS += 1;
+    } else {
+        HARD_HITS += 1;
+    }
+    let key = ReportKey { pc, kind, write };
+    if REPORTED.insert(key) {
+        // a new (site, kind) in this execution: feed it back as coverage so the fuzzer keeps
+        // inputs that reach new violation sites even when the edge map does not change
+        if !NOCOV {
+            let h = (pc ^ ((kind as u32) << 24) ^ ((write as u32) << 31)).wrapping_mul(0x9E3779B1);
+            let idx = (h >> 19) as usize % crate::engine::COV_AREA_PTR.len();
+            crate::engine::COV_AREA_PTR[idx] = crate::engine::COV_AREA_PTR[idx].wrapping_add(1);
+        }
+        if VERBOSE {
+            let region = owner_of(addr);
+            eprintln!(
+                "==ASAN== {} addr={:#010x} size={} pc={:#x} region={}{}{}{}",
+                if write { "oob-write" } else { "oob-read" },
+                addr,
+                size,
+                pc,
+                kind_name(kind),
+                region,
+                if note.is_empty() { "" } else { " " },
+                note
+            );
+        }
+    }
+    if HALT && !soft {
+        exit_hook_crash();
+    }
+}
+
+/// For pool kinds: which pool and block the byte belongs to (report text only).
+unsafe fn owner_of(addr: u32) -> String {
+    let cfg = CFG.as_ref().unwrap();
+    for (&pool, &fam) in POOLS.iter() {
+        let a = cfg.pools[fam];
+        let size = rd32(pool + a.size_off);
+        if addr >= pool && addr < pool.wrapping_add(size) {
+            return format!(" pool={:#x}+{:#x}", pool, addr - pool);
+        }
+    }
+    String::new()
+}
+
+/// Called from the Thumb fast path when an access needs a full check.
+pub unsafe extern "aapcs" fn slow_check(addr: u32, size: u32, site: u32) {
+    let cfg = CFG.as_ref().unwrap_unchecked();
+    let s = match SITES.get(&(site & !1)) {
+        Some(s) => *s,
+        None => Site { pc: site, size, write: false },
+    };
+    for i in 0..size {
+        let b = addr.wrapping_add(i);
+        if !in_ram(b) {
+            continue;
+        }
+        let k = SHADOW[(b - cfg.ram_base) as usize];
+        if k != K_OK {
+            report(s.write, b, size, s.pc, k, "");
+            return;
+        }
+    }
+}
+
+unsafe fn check_range(write: bool, addr: u32, n: u32, pc: u32, note: &str) {
+    if n == 0 || IN_ALLOC > 0 {
+        return;
+    }
+    let cfg = CFG.as_ref().unwrap_unchecked();
+    for i in 0..n {
+        let b = addr.wrapping_add(i);
+        if !in_ram(b) {
+            continue;
+        }
+        let k = SHADOW[(b - cfg.ram_base) as usize];
+        if k != K_OK {
+            let note = format!("{} off={:#x}", note, i);
+            report(write, b, n, pc, k, &note);
+            return;
+        }
+    }
+}
+
+// ---- interceptors -------------------------------------------------------------------------
+// No-return hooks run with the firmware's r0-r3 as arguments; the hook shell has pushed
+// {r0-r12, lr} and set r9 = sp + 48, so the firmware LR (the caller) is at [r9, #4].
+
+#[naked]
+unsafe extern "aapcs" fn memcpy_shim() {
+    asm!("ldr r3, [r9, #4]", "b {f}", f = sym memcpy_hook, options(noreturn));
+}
+
+#[naked]
+unsafe extern "aapcs" fn memset_shim() {
+    asm!("ldr r3, [r9, #4]", "b {f}", f = sym memset_hook, options(noreturn));
+}
+
+/// Call site of the intercepted function. LR points into the rewritten code; the rewriter's BL
+/// stub logs the original call-site PC at `RECOMPILED_CODE[0]` before every call, so use that.
+#[inline(always)]
+unsafe fn caller_pc(lr: u32) -> u32 {
+    let rc = crate::engine::RECOMPILED_CODE;
+    if (lr & !1) >= rc && rc != 0 {
+        ptr::read_volatile(rc as *const u32)
+    } else {
+        (lr & !1).wrapping_sub(4)
+    }
+}
+
+unsafe extern "aapcs" fn memcpy_hook(dst: u32, src: u32, n: u32, lr: u32) {
+    let pc = caller_pc(lr);
+    let note = format!("(memcpy dst={:#x} src={:#x} n={})", dst, src, n);
+    check_range(false, src, n, pc, &note);
+    check_range(true, dst, n, pc, &note);
+}
+
+unsafe extern "aapcs" fn memset_hook(dst: u32, _v: u32, n: u32, lr: u32) {
+    let note = format!("(memset dst={:#x} n={})", dst, n);
+    check_range(true, dst, n, caller_pc(lr), &note);
+}
+
+// ---- pool allocator hooks -----------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn rd32(a: u32) -> u32 {
+    ptr::read_volatile(a as *const u32)
+}
+
+unsafe extern "aapcs" fn alloc_entry_hook(pool: u32, n: u32) {
+    IN_ALLOC += 1;
+    PENDING_POOL = pool;
+    PENDING_REQ = n;
+}
+
+unsafe extern "aapcs" fn alloc_exit_hook(ret: u32) {
+    IN_ALLOC = IN_ALLOC.saturating_sub(1);
+    if PENDING_POOL == 0 {
+        return;
+    }
+    POOLS.entry(PENDING_POOL).or_insert(PENDING_FAMILY);
+    if ret != 0 {
+        REQ.insert(ret, PENDING_REQ);
+    }
+    resync(PENDING_POOL, "alloc");
+}
+
+unsafe extern "aapcs" fn free_entry_hook(pool: u32, p: u32) {
+    IN_ALLOC += 1;
+    PENDING_POOL = pool;
+    REQ.remove(&p);
+}
+
+unsafe extern "aapcs" fn free_exit_hook() {
+    IN_ALLOC = IN_ALLOC.saturating_sub(1);
+    if PENDING_POOL == 0 {
+        return;
+    }
+    POOLS.entry(PENDING_POOL).or_insert(PENDING_FAMILY);
+    resync(PENDING_POOL, "free");
+}
+
+/// Rebuild the pool's shadow from its own metadata, and check the metadata on the way
+/// (EVAL-PLAN §4.1 free-list check). Returns false if the lists are corrupt.
+unsafe fn resync(pool: u32, when: &str) -> bool {
+    let cfg = CFG.as_ref().unwrap();
+    let fam = *POOLS.get(&pool).unwrap_or(&0);
+    let a = cfg.pools[fam];
+    let size = rd32(pool + a.size_off);
+    let end = pool.wrapping_add(size);
+    if !in_ram(pool) || size < a.ctrl_size || !in_ram(end.wrapping_sub(1)) {
+        corrupt(pool, pool + a.size_off, &format!("pool size {:#x} ({})", size, when));
+        return false;
+    }
+    poison(pool, size, K_FREE);
+    poison(pool, a.ctrl_size, K_HEADER);
+    let mut ok = true;
+    for (head_off, allocated) in [(a.free_head_off, false), (a.alloc_head_off, true)] {
+        let mut link = pool + head_off;
+        let mut p = rd32(link);
+        let mut n = 0;
+        while p != 0 {
+            let bsz = if p % 4 == 0 && p >= pool + a.ctrl_size && p < end.saturating_sub(8) {
+                rd32(p)
+            } else {
+                0
+            };
+            if bsz < 8 || bsz % 4 != 0 || (p as u64 + bsz as u64) > end as u64 || n > 4096 {
+                corrupt(
+                    pool,
+                    link,
+                    &format!(
+                        "{} list node {:#x} size {:#x} via link {:#x} ({})",
+                        if allocated { "alloc" } else { "free" },
+                        p,
+                        bsz,
+                        link,
+                        when
+                    ),
+                );
+                ok = false;
+                break;
+            }
+            poison(p, 8, K_HEADER);
+            if allocated {
+                let user = bsz - 8;
+                let req = REQ.get(&(p + 8)).map(|&r| r.min(user)).unwrap_or(user);
+                unpoison(p + 8, req);
+                poison(p + 8 + req, user - req, K_TAIL);
+            }
+            link = p + 4;
+            p = rd32(link);
+            n += 1;
+        }
+    }
+    ok
+}
+
+unsafe fn corrupt(pool: u32, at: u32, what: &str) {
+    let saved = IN_ALLOC;
+    IN_ALLOC = 0;
+    let key = ReportKey { pc: at, kind: K_HEADER, write: true };
+    HARD_HITS += 1;
+    if REPORTED.insert(key) && VERBOSE {
+        eprintln!("==ASAN== pool-corrupt pool={:#x} {}", pool, what);
+    }
+    IN_ALLOC = saved;
+}
+
+// ---- execution end ------------------------------------------------------------------------
+
+/// Ends the execution as a crash (r0 = 1 -> ExitKind::Crash).
+#[naked]
+pub unsafe extern "aapcs" fn exit_hook_crash() {
+    asm!(
+        "mov r0, 1",
+        "mov r7, #0x30000000",
+        "ldr sp, [r7, #16]",
+        "ldr pc, [r7, #24]",
+        options(noreturn)
+    )
+}
+
+/// Harness exit hook: final pool check, then crash if any hard violation was seen.
+pub unsafe fn on_exit() {
+    if ENABLED {
+        let pools: Vec<u32> = POOLS.keys().copied().collect();
+        for p in pools {
+            resync(p, "exit");
+        }
+        if VERBOSE {
+            eprintln!(
+                "==ASAN== end: hard={} soft={} sites={} instrumented={} skipped sp={} pc={} other={}",
+                HARD_HITS, SOFT_HITS, REPORTED.len(), N_INSTR, N_SKIP_SP, N_SKIP_PC, N_SKIP_OTHER
+            );
+        }
+        if HARD_HITS > 0 {
+            exit_hook_crash();
+        }
+    }
+    crate::utils::exit_hook_ok();
+}
+
+// ---- code generation ----------------------------------------------------------------------
+
+#[inline(always)]
+fn t16(out: &mut Vec<u8>, hw: u32) {
+    out.extend_from_slice(&(hw as u16).to_le_bytes());
+}
+
+#[inline(always)]
+fn t32(out: &mut Vec<u8>, hw1: u32, hw2: u32) {
+    t16(out, hw1);
+    t16(out, hw2);
+}
+
+fn enc_bl(src: u32, dst: u32) -> (u32, u32) {
+    let off = dst.wrapping_sub(src + 4) as i32;
+    let off = off as u32;
+    let s = (off >> 24) & 1;
+    let i1 = (off >> 23) & 1;
+    let i2 = (off >> 22) & 1;
+    let j1 = 1 - (i1 ^ s);
+    let j2 = 1 - (i2 ^ s);
+    (
+        0xF000 | (s << 10) | ((off >> 12) & 0x3FF),
+        0xD000 | (j1 << 13) | (j2 << 11) | ((off >> 1) & 0x7FF),
+    )
+}
+
+/// capstone register id -> r0..r15 (13 = sp, 14 = lr, 15 = pc)
+fn reg_num(id: u16) -> Option<u32> {
+    match id {
+        66..=78 => Some((id - 66) as u32),
+        10 => Some(14),
+        11 => Some(15),
+        12 => Some(13),
+        _ => None,
+    }
+}
+
+fn cond_code(c: &str) -> u32 {
+    match c {
+        "eq" => 0,
+        "ne" => 1,
+        "hs" | "cs" => 2,
+        "lo" | "cc" => 3,
+        "mi" => 4,
+        "pl" => 5,
+        "vs" => 6,
+        "vc" => 7,
+        "hi" => 8,
+        "ls" => 9,
+        "ge" => 10,
+        "lt" => 11,
+        "gt" => 12,
+        "le" => 13,
+        _ => 14,
+    }
+}
+
+unsafe fn skipped(addr: u32) -> bool {
+    match CFG.as_ref() {
+        Some(cfg) => cfg.skip.iter().any(|&(s, e)| addr >= s && addr < e),
+        None => true,
+    }
+}
+
+/// Address computation of one access: r0 = effective address, size in bytes.
+enum Ea {
+    /// r0 = Rb + disp
+    Imm(u32, i32),
+    /// r0 = Rb + (Ri << k)
+    Reg(u32, u32, u32),
+}
+
+/// Emit the inline check for `insn` at `top` (the rewriter's current output position) and
+/// return the number of bytes written; 0 if the instruction is not instrumented. `cond` is the
+/// instruction's condition when it came from an IT block (the check is skipped when the
+/// instruction would not execute).
+pub unsafe fn emit_check(
+    cs: &Capstone,
+    insn: &capstone::Insn,
+    detail: &capstone::InsnDetail,
+    cond: Option<&str>,
+    top: u32,
+) -> u32 {
+    if !ENABLED || CHECK_FN == 0 {
+        return 0;
+    }
+    let addr = insn.address() as u32;
+    if skipped(addr) {
+        return 0;
+    }
+    let _ = cs;
+    let id = insn.id().0;
+    use ArmInsn::*;
+    let is = |x: ArmInsn| id == x as u32;
+    let arch = detail.arch_detail();
+    let arm = arch.arm().unwrap();
+    let ops: Vec<_> = arm.operands().collect();
+
+    let write;
+    let size;
+    let ea;
+    if is(ARM_INS_LDM) || is(ARM_INS_LDMDB) || is(ARM_INS_STM) || is(ARM_INS_STMDB) {
+        write = is(ARM_INS_STM) || is(ARM_INS_STMDB);
+        let base = match ops.get(0).map(|o| o.op_type.clone()) {
+            Some(ArmOperandType::Reg(r)) => reg_num(r.0),
+            _ => None,
+        };
+        let base = match base {
+            Some(b) => b,
+            None => {
+                N_SKIP_OTHER += 1;
+                return 0;
+            }
+        };
+        if base == 13 {
+            N_SKIP_SP += 1;
+            return 0;
+        }
+        let n = (ops.len() as u32).saturating_sub(1);
+        size = 4 * n;
+        ea = if is(ARM_INS_LDMDB) || is(ARM_INS_STMDB) {
+            Ea::Imm(base, -(size as i32))
+        } else {
+            Ea::Imm(base, 0)
+        };
+    } else {
+        let (sz, w) = if is(ARM_INS_LDRB) || is(ARM_INS_LDRSB) || is(ARM_INS_LDREXB)
+            || is(ARM_INS_LDRBT) || is(ARM_INS_LDRSBT)
+        {
+            (1, false)
+        } else if is(ARM_INS_STRB) || is(ARM_INS_STREXB) || is(ARM_INS_STRBT) {
+            (1, true)
+        } else if is(ARM_INS_LDRH) || is(ARM_INS_LDRSH) || is(ARM_INS_LDREXH)
+            || is(ARM_INS_LDRHT) || is(ARM_INS_LDRSHT)
+        {
+            (2, false)
+        } else if is(ARM_INS_STRH) || is(ARM_INS_STREXH) || is(ARM_INS_STRHT) {
+            (2, true)
+        } else if is(ARM_INS_LDR) || is(ARM_INS_LDREX) || is(ARM_INS_LDRT) {
+            (4, false)
+        } else if is(ARM_INS_STR) || is(ARM_INS_STREX) || is(ARM_INS_STRT) {
+            (4, true)
+        } else if is(ARM_INS_LDRD) || is(ARM_INS_LDREXD) {
+            (8, false)
+        } else if is(ARM_INS_STRD) || is(ARM_INS_STREXD) {
+            (8, true)
+        } else if is(ARM_INS_VLDR) || is(ARM_INS_VSTR) {
+            let dreg = insn.op_str().map(|s| s.starts_with('d')).unwrap_or(false);
+            (if dreg { 8 } else { 4 }, is(ARM_INS_VSTR))
+        } else {
+            return 0; // not a data access we instrument
+        };
+        size = sz;
+        write = w;
+        let mi = match ops.iter().position(|o| matches!(o.op_type, ArmOperandType::Mem(_))) {
+            Some(i) => i,
+            None => {
+                N_SKIP_OTHER += 1;
+                return 0;
+            }
+        };
+        let op = &ops[mi];
+        let mem = match op.op_type {
+            ArmOperandType::Mem(m) => m,
+            _ => unreachable!(),
+        };
+        let base = match reg_num(mem.base().0) {
+            Some(b) => b,
+            None => {
+                N_SKIP_OTHER += 1;
+                return 0;
+            }
+        };
+        if base == 13 {
+            N_SKIP_SP += 1;
+            return 0;
+        }
+        if base == 15 {
+            N_SKIP_PC += 1;
+            return 0;
+        }
+        let post_index = mi + 1 < ops.len();
+        if post_index {
+            ea = Ea::Imm(base, 0);
+        } else if mem.index().0 != 0 {
+            let ri = match reg_num(mem.index().0) {
+                Some(r) if r < 13 && mem.scale() >= 0 => r,
+                _ => {
+                    N_SKIP_OTHER += 1;
+                    return 0;
+                }
+            };
+            let k = match op.shift {
+                ArmShift::Invalid => 0,
+                ArmShift::Lsl(k) if k <= 3 => k,
+                _ => {
+                    N_SKIP_OTHER += 1;
+                    return 0;
+                }
+            };
+            ea = Ea::Reg(base, ri, k);
+        } else {
+            let mut d = mem.disp();
+            if op.subtracted && d > 0 {
+                d = -d;
+            }
+            if d.abs() > 4095 {
+                N_SKIP_OTHER += 1;
+                return 0;
+            }
+            ea = Ea::Imm(base, d);
+        }
+    }
+    if size == 0 {
+        return 0;
+    }
+
+    // stub: push {r0,r1,lr}; r0 = EA; movw r1,#size; bl check; pop.w {r0,r1,lr}
+    let mut body: Vec<u8> = Vec::with_capacity(24);
+    t16(&mut body, 0xB503);
+    match ea {
+        Ea::Imm(rb, 0) => t16(&mut body, 0x4600 | (rb << 3)), // mov r0, rb (no flags)
+        Ea::Imm(rb, d) => {
+            let imm = d.unsigned_abs();
+            let base_op = if d < 0 { 0xF2A0 } else { 0xF200 }; // subw / addw
+            t32(
+                &mut body,
+                base_op | (((imm >> 11) & 1) << 10) | rb,
+                (((imm >> 8) & 7) << 12) | (imm & 0xff),
+            );
+        }
+        Ea::Reg(rb, ri, k) => {
+            // add.w r0, rb, ri, lsl #k
+            t32(&mut body, 0xEB00 | rb, (((k >> 2) & 7) << 12) | ((k & 3) << 6) | ri);
+        }
+    }
+    // movw r1, #size
+    t32(
+        &mut body,
+        0xF240 | (((size >> 11) & 1) << 10) | ((size >> 12) & 0xF),
+        (((size >> 8) & 7) << 12) | (1 << 8) | (size & 0xff),
+    );
+    let prefix = if cond.is_some() { 2 } else { 0 };
+    let bl_at = top + prefix + body.len() as u32;
+    let (h1, h2) = enc_bl(bl_at, CHECK_FN);
+    t32(&mut body, h1, h2);
+    t32(&mut body, 0xE8BD, 0x4003); // pop.w {r0, r1, lr}
+
+    let mut out: Vec<u8> = Vec::with_capacity(28);
+    if let Some(c) = cond {
+        // b<inverse cond> over the stub
+        let inv = cond_code(c) ^ 1;
+        let imm8 = (body.len() as u32 - 2) / 2;
+        t16(&mut out, 0xD000 | (inv << 8) | imm8);
+    }
+    out.extend_from_slice(&body);
+    ptr::copy_nonoverlapping(out.as_ptr(), top as *mut u8, out.len());
+    SITES.insert(bl_at + 4, Site { pc: addr, size, write });
+    N_INSTR += 1;
+    out.len() as u32
+}
+
+/// Assemble the shared fast-path check routine at `top`; returns its size. Called once from
+/// `engine::init` after the rewritten-code area is mapped.
+pub unsafe fn install(ks: &keystone::Keystone, top: u32) -> u32 {
+    if !ENABLED || CFG.is_none() {
+        ENABLED = false;
+        return 0;
+    }
+    let cfg = CFG.as_ref().unwrap();
+    let sh = SHADOW.as_ptr() as u32;
+    let slow = slow_check as *const fn() as u32;
+    let src = format!(
+        "push {{r2, r3, r4}}
+        mrs r3, apsr
+        movw r4, #{rl}
+        movt r4, #{rh}
+        subs r2, r0, r4
+        movw r4, #{zl}
+        movt r4, #{zh}
+        cmp r2, r4
+        bhs ok
+        cmp r1, #4
+        bhi slow
+        movw r4, #{sl}
+        movt r4, #{shh}
+        add r4, r4, r2
+        ldrb r2, [r4]
+        cbnz r2, slow
+        add r4, r4, r1
+        subs r4, r4, #1
+        ldrb r2, [r4]
+        cbnz r2, slow
+    ok:
+        msr APSR_nzcvqg, r3
+        pop {{r2, r3, r4}}
+        bx lr
+    slow:
+        push {{r0, r1, r3, r5, r12, lr}}
+        mov r2, lr
+        mov r5, sp
+        bic r12, r5, #7
+        mov sp, r12
+        movw r12, #{fl}
+        movt r12, #{fh}
+        blx r12
+        mov sp, r5
+        pop {{r0, r1, r3, r5, r12, lr}}
+        b ok",
+        rl = cfg.ram_base & 0xffff,
+        rh = cfg.ram_base >> 16,
+        zl = cfg.ram_size & 0xffff,
+        zh = cfg.ram_size >> 16,
+        sl = sh & 0xffff,
+        shh = sh >> 16,
+        fl = slow & 0xffff,
+        fh = slow >> 16,
+    );
+    let code = ks.asm(src, top as u64).expect("asan: assembling check routine failed").bytes;
+    ptr::copy_nonoverlapping(code.as_ptr(), top as *mut u8, code.len());
+    CHECK_FN = top;
+    let len = (code.len() as u32 + 3) & !3;
+    if VERBOSE {
+        eprintln!(
+            "==ASAN== check routine at {:#x} ({} bytes), shadow at {:#x}, {} pool family(ies)",
+            top,
+            code.len(),
+            sh,
+            cfg.pools.len()
+        );
+    }
+    len
+}

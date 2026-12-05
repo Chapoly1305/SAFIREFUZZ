@@ -440,6 +440,20 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
 
                             break 'outer;
                         } else {
+                            {
+                                let cond_s = if curr_it_block.is_open {
+                                    Some(curr_it_block.conditions[curr_it_block.counter].clone())
+                                } else {
+                                    None
+                                };
+                                RECOMPILED_CODE_TOP += crate::asan::emit_check(
+                                    cs,
+                                    i,
+                                    &detail,
+                                    cond_s.as_deref(),
+                                    RECOMPILED_CODE_TOP,
+                                );
+                            }
                             if curr_it_block.is_open {
                                 let it_insn = &mut ks
                                     .asm(
@@ -1012,6 +1026,20 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
                         // leave space for resolved jump
                         RECOMPILED_CODE_TOP += len as u32 + 16;
                     } else {
+                        {
+                            let cond_s = if curr_it_block.is_open {
+                                Some(curr_it_block.conditions[curr_it_block.counter].clone())
+                            } else {
+                                None
+                            };
+                            RECOMPILED_CODE_TOP += crate::asan::emit_check(
+                                cs,
+                                i,
+                                &detail,
+                                cond_s.as_deref(),
+                                RECOMPILED_CODE_TOP,
+                            );
+                        }
                         if curr_it_block.is_open {
                             let it_insn = &mut ks
                                 .asm(
@@ -1797,6 +1825,10 @@ pub unsafe fn init(code: &[u8]) -> Result<(), String> {
             )
             .unwrap()
             .bytes;
+
+        // redzone sanitizer: shared check routine at the end of the rewritten-code area (the
+        // start is reserved: the entry block must be the first block at RECOMPILED_CODE + 32)
+        crate::asan::install(ks, RECOMPILED_CODE + (code_len * 10) as u32 - 0x400);
 
         ENTRY = harness::ENTRY;
         START_TIME = SystemTime::now();

@@ -9,6 +9,7 @@
 #![feature(asm_const)]
 #![feature(slice_internals)]
 
+pub mod asan;
 pub mod engine;
 pub mod handlers;
 pub mod harness;
@@ -197,6 +198,8 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
                         let ret = engine::start_execution(engine::ENTRY, &engine::FUZZ_INPUT[..]);
                         if ret == 3 {
                             println!("[!] Timeout reported");
+                        } else if ret == 1 {
+                            println!("[!] Crash reported");
                         }
                         engine::NUM_EXECS += 1;
 
@@ -273,6 +276,8 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
                                 engine::start_execution(engine::ENTRY, &engine::FUZZ_INPUT[..]);
                             if ret == 3 {
                                 println!("[!] Timeout reported");
+                            } else if ret == 1 {
+                                println!("[!] Crash reported");
                             }
                             engine::NUM_EXECS += 1;
                         }
