@@ -300,25 +300,43 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
                             let mut shell_code: Vec<u8> = Vec::new();
                             // handle conditional ldr ('it' insn)
                             if curr_it_block.is_open {
+                                // movw/movt: a literal address above 0xffff has no `mov`
+                                // immediate encoding (keystone fails, the rewriter panicked).
+                                // Every instruction inside the IT block carries the condition:
+                                // keystone silently assembles 0 bytes for an IT block whose
+                                // instructions lack the suffix, which dropped the load.
                                 let asm_str = if insn_id == ArmInsn::ARM_INS_VLDR as u32 {
                                     format!(
                                         "push {{r0}}
-                                        itt {0}
-                                        mov r0, {2}
-                                        vldr {1}, [r0]
+                                        ittt {0}
+                                        movw{0} r0, {2}
+                                        movt{0} r0, {3}
+                                        vldr{0} {1}, [r0]
                                         pop {{r0}}",
-                                        curr_it_block.conditions[curr_it_block.counter], rt, target
+                                        curr_it_block.conditions[curr_it_block.counter],
+                                        rt,
+                                        target_w,
+                                        target_t
                                     )
                                 } else {
                                     format!(
-                                        "itt {0}
-                                        mov {1}, {2}
-                                        ldr {1}, [{1}]",
-                                        curr_it_block.conditions[curr_it_block.counter], rt, target
+                                        "ittt {0}
+                                        movw{0} {1}, {2}
+                                        movt{0} {1}, {3}
+                                        ldr{0} {1}, [{1}]",
+                                        curr_it_block.conditions[curr_it_block.counter],
+                                        rt,
+                                        target_w,
+                                        target_t
                                     )
                                 };
 
                                 shell_code.append(&mut ks.asm(asm_str, 0).unwrap().bytes);
+                                assert!(
+                                    !shell_code.is_empty(),
+                                    "keystone produced no code for conditional literal load at {:#x}",
+                                    curr_addr
+                                );
 
                                 curr_it_block.counter += 1;
                                 if curr_it_block.counter == curr_it_block.conditions.len() {
