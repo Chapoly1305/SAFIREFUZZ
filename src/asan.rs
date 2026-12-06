@@ -20,6 +20,10 @@
 //!   followed by `==ASAN==   block:` / `freed:` lines for the nearest block and, for mem* and
 //!   ldm/stm accesses, a `range:` line listing every region the access crosses. In pool mode a
 //!   block's range is the allocator block including its 8-byte header.
+//! * `NN_ASAN_ALLOC=replace` (wiki EMU-3076): alloc/free served from a sanitizer-owned arena in
+//!   the firmware pool's own region, with redzones and a FIFO quarantine (LibAFL default frontend
+//!   logic); reports `use-after-free` (region `quarantine`) and overflows into a `redzone`. In
+//!   this mode a block's range is the usable bytes the firmware's allocator would have given.
 //! * free checks (wiki EMU-3075): freeing a pointer that is not a live block is reported as
 //!   `double-free` (pointer of a block freed earlier in the execution) or `invalid-free`.
 //!
@@ -39,7 +43,7 @@ use capstone::arch::arm::{ArmInsn, ArmOperandType, ArmShift};
 use capstone::prelude::*;
 use core::arch::asm;
 use core::ptr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 // ---- shadow kinds -------------------------------------------------------------------------
 pub const K_OK: u8 = 0;
@@ -54,6 +58,8 @@ pub const K_HEADER: u8 = 0xfa;
 pub const K_FREE: u8 = 0xfb;
 /// bytes of an allocated block past the size the caller requested
 pub const K_TAIL: u8 = 0xfc;
+/// replace mode: freed block waiting in the quarantine
+pub const K_QUAR: u8 = 0xfd;
 /// report kinds that are not shadow values (report keys only)
 const R_DOUBLE_FREE: u8 = 0xf0;
 const R_INVALID_FREE: u8 = 0xf1;
@@ -65,6 +71,7 @@ pub fn kind_name(k: u8) -> &'static str {
         K_HEADER => "pool-header",
         K_FREE => "pool-free",
         K_TAIL => "pool-alloc-tail",
+        K_QUAR => "quarantine",
         _ => "unknown",
     }
 }
@@ -155,6 +162,18 @@ static mut REQ: BTreeMap<u32, u32> = BTreeMap::new();
 /// harness regions applied at every reset: (start, len, kind)
 static mut STATIC_REGIONS: Vec<(u32, u32, u8)> = Vec::new();
 
+/// `NN_ASAN_ALLOC=replace` (wiki EMU-3076): alloc/free are served by `Arena` below instead of the
+/// firmware's pool allocator
+static mut REPLACE: bool = false;
+/// `NN_ASAN_REDZONE`: redzone bytes on each side of a block (replace mode)
+static mut REDZONE: u32 = 16;
+/// `NN_ASAN_QUARANTINE`: bytes of freed blocks held back from reuse (replace mode)
+static mut QUARANTINE: u32 = 4096;
+/// pool control block address -> arena over the rest of that pool (replace mode)
+static mut ARENAS: BTreeMap<u32, Arena> = BTreeMap::new();
+/// live user pointer -> backend chunk (start, len) and its pool (replace mode)
+static mut ALLOCS: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
+
 /// Every block allocated in this execution, live or freed, in allocation order (report detail,
 /// wiki EMU-3074). Capped at `MAX_BLOCKS`; later blocks are not recorded.
 #[derive(Clone, Copy)]
@@ -212,6 +231,13 @@ pub unsafe fn configure(cfg: Config) {
     VERBOSE = env_on("ASAN_VERBOSE");
     SOFT_CRASH = env_on("ASAN_SOFT_CRASH");
     NOCOV = env_on("ASAN_NOCOV");
+    REPLACE = env_get("ASAN_ALLOC").map(|v| v == "replace").unwrap_or(false);
+    if let Some(v) = env_get("ASAN_REDZONE").and_then(|v| v.parse::<u32>().ok()) {
+        REDZONE = (v + 3) & !3;
+    }
+    if let Some(v) = env_get("ASAN_QUARANTINE").and_then(|v| v.parse::<u32>().ok()) {
+        QUARANTINE = v;
+    }
     if let Some(list) = env_get("ASAN_IGNORE") {
         for s in list.split(',') {
             let s = s.trim().trim_start_matches("0x");
@@ -222,7 +248,12 @@ pub unsafe fn configure(cfg: Config) {
     }
     assert!(cfg.ram_size as usize + SHADOW_SLACK <= SHADOW_MAX, "asan: RAM too large for shadow");
     if ENABLED {
-        for p in cfg.pools.iter() {
+        for p in cfg.pools.iter().filter(|_| REPLACE) {
+            // the hooks replace the whole function and return to the caller
+            crate::utils::register_hook(p.alloc_entry, replace_alloc_shim as *const fn());
+            crate::utils::register_hook(p.free_entry, replace_free_shim as *const fn());
+        }
+        for p in cfg.pools.iter().filter(|_| !REPLACE) {
             crate::utils::register_hook_noreturn(p.alloc_entry, alloc_entry_shim as *const fn());
             crate::utils::register_hook_noreturn(p.alloc_exit, alloc_exit_hook as *const fn());
             crate::utils::register_hook_noreturn(p.free_entry, free_entry_shim as *const fn());
@@ -264,6 +295,8 @@ pub unsafe fn reset() {
     REQ.clear();
     BLOCKS.clear();
     LIVE.clear();
+    ARENAS.clear();
+    ALLOCS.clear();
     ALLOC_SEQ = 0;
     FREE_SEQ = 0;
     REPORTED.clear();
@@ -319,7 +352,13 @@ unsafe fn report(
         let region = owner_of(addr);
         eprintln!(
             "==ASAN== {} addr={:#010x} size={} pc={:#x} region={}{}{}{}",
-            if write { "oob-write" } else { "oob-read" },
+            if kind == K_QUAR {
+                "use-after-free"
+            } else if write {
+                "oob-write"
+            } else {
+                "oob-read"
+            },
             addr,
             size,
             pc,
@@ -736,8 +775,12 @@ unsafe extern "aapcs" fn alloc_exit_hook(ret: u32) {
 
 unsafe extern "aapcs" fn free_entry_hook(pool: u32, p: u32, lr: u32) {
     let lr = guest_lr(lr);
-    if p != 0 && !track_free(p, lr) {
-        report_bad_free(p, lr);
+    if p != 0 {
+        let valid = REQ.contains_key(&p);
+        track_free(p, lr);
+        if !valid {
+            report_bad_free(p, lr);
+        }
     }
     IN_ALLOC += 1;
     PENDING_POOL = pool;
@@ -751,6 +794,159 @@ unsafe extern "aapcs" fn free_exit_hook() {
     }
     POOLS.entry(PENDING_POOL).or_insert(PENDING_FAMILY);
     resync(PENDING_POOL, "free");
+}
+
+// ---- replacement allocator (NN_ASAN_ALLOC=replace, wiki EMU-3076) --------------------------
+// Frontend logic ported from LibAFL `crates/libafl_asan/src/allocator/frontend/default.rs`
+// (MIT/Apache-2.0): every block gets `REDZONE` bytes on each side, metadata is out of band,
+// freed blocks go through a FIFO quarantine of `QUARANTINE` bytes before their memory is reused.
+// The backend is a first-fit free list over the firmware pool's own region (everything after
+// its control block, as set up by the firmware's pool_create), so the arena lies in shadowed RAM.
+// The firmware's size rules are kept: a request of 0 or on a NULL pool returns NULL; the usable
+// size is (n + 3) & ~3 (wrapping) + 8, at least 8, minus the 8-byte header, as in `sub_45a64`
+// / `sub_4bc48`; the usable bytes are zeroed like the firmware does. Pool statistics in the
+// control block (used / low-water bytes) are not updated.
+
+/// LibAFL's ALLOC_ALIGN_SIZE on a 32-bit guest
+const ALLOC_ALIGN: u32 = 8;
+
+struct Arena {
+    /// free backend ranges: start -> len (coalesced)
+    free: BTreeMap<u32, u32>,
+    /// (backend start, backend len) in free order
+    quarantine: VecDeque<(u32, u32)>,
+    quarantine_used: u32,
+}
+
+impl Arena {
+    unsafe fn new(pool: u32) -> Option<Arena> {
+        let cfg = CFG.as_ref().unwrap();
+        let a = cfg.pools[0];
+        let size = rd32(pool + a.size_off);
+        let end = pool.wrapping_add(size);
+        if !in_ram(pool) || size < a.ctrl_size + 2 * ALLOC_ALIGN || !in_ram(end.wrapping_sub(1)) {
+            return None;
+        }
+        let lo = (pool + a.ctrl_size + ALLOC_ALIGN - 1) & !(ALLOC_ALIGN - 1);
+        let hi = end & !(ALLOC_ALIGN - 1);
+        poison(pool, a.ctrl_size, K_HEADER);
+        poison(pool + a.ctrl_size, size - a.ctrl_size, K_FREE);
+        let mut free = BTreeMap::new();
+        free.insert(lo, hi - lo);
+        Some(Arena { free, quarantine: VecDeque::new(), quarantine_used: 0 })
+    }
+
+    fn backend_alloc(&mut self, len: u32) -> Option<u32> {
+        let (&start, &flen) = self.free.iter().find(|(_, &l)| l >= len)?;
+        self.free.remove(&start);
+        if flen > len {
+            self.free.insert(start + len, flen - len);
+        }
+        Some(start)
+    }
+
+    fn backend_dealloc(&mut self, start: u32, len: u32) {
+        let (mut s, mut l) = (start, len);
+        if let Some((&ps, &pl)) = self.free.range(..s).next_back() {
+            if ps + pl == s {
+                self.free.remove(&ps);
+                s = ps;
+                l += pl;
+            }
+        }
+        if let Some(&nl) = self.free.get(&(s + l)) {
+            self.free.remove(&(s + l));
+            l += nl;
+        }
+        self.free.insert(s, l);
+    }
+
+    unsafe fn purge_quarantine(&mut self) {
+        while self.quarantine_used > QUARANTINE {
+            let (start, len) = match self.quarantine.pop_front() {
+                Some(q) => q,
+                None => break,
+            };
+            self.backend_dealloc(start, len);
+            poison(start, len, K_FREE);
+            self.quarantine_used -= len;
+        }
+    }
+}
+
+fn align_up(v: u32) -> u32 {
+    v.wrapping_add(ALLOC_ALIGN - 1) & !(ALLOC_ALIGN - 1)
+}
+
+// does-return hook shell: push {r1-r11, lr}, r9 = sp + 48, so the firmware LR is at [r9, #-4]
+#[naked]
+unsafe extern "aapcs" fn replace_alloc_shim() {
+    asm!("ldr r2, [r9, #-4]", "b {f}", f = sym replace_alloc, options(noreturn));
+}
+
+#[naked]
+unsafe extern "aapcs" fn replace_free_shim() {
+    asm!("ldr r2, [r9, #-4]", "b {f}", f = sym replace_free, options(noreturn));
+}
+
+unsafe extern "aapcs" fn replace_alloc(pool: u32, n: u32, lr: u32) -> u32 {
+    let lr = guest_lr(lr);
+    if pool == 0 || n == 0 {
+        return 0;
+    }
+    if !ARENAS.contains_key(&pool) {
+        match Arena::new(pool) {
+            Some(a) => {
+                ARENAS.insert(pool, a);
+                POOLS.entry(pool).or_insert(0);
+            }
+            None => return 0,
+        }
+    }
+    let arena = ARENAS.get_mut(&pool).unwrap();
+    // firmware size rule: usable bytes of the block it would have returned
+    let blk = (if n % 4 != 0 { n.wrapping_add(3) & !3 } else { n }).wrapping_add(8).max(8);
+    let usable = blk - 8;
+    let rz = REDZONE;
+    let au = align_up(usable);
+    let total = 2 * rz as u64 + au as u64;
+    if au < usable || total > u32::MAX as u64 {
+        return 0;
+    }
+    let total = total as u32;
+    let orig = match arena.backend_alloc(total) {
+        Some(o) => o,
+        None => return 0,
+    };
+    let data = orig + rz;
+    let req = n.min(usable);
+    poison(orig, rz, K_REDZONE);
+    unpoison(data, req);
+    poison(data + req, total - rz - req, K_REDZONE);
+    ptr::write_bytes(data as *mut u8, 0, usable as usize);
+    ALLOCS.insert(data, (orig, total, pool));
+    track_alloc(data, data, data + usable, n, lr);
+    data
+}
+
+unsafe extern "aapcs" fn replace_free(_pool: u32, p: u32, lr: u32) -> u32 {
+    let lr = guest_lr(lr);
+    if p == 0 {
+        return 0;
+    }
+    match ALLOCS.remove(&p) {
+        Some((orig, total, pool)) => {
+            track_free(p, lr);
+            poison(orig, total, K_QUAR);
+            if let Some(arena) = ARENAS.get_mut(&pool) {
+                arena.quarantine.push_back((orig, total));
+                arena.quarantine_used += total;
+                arena.purge_quarantine();
+            }
+        }
+        None => report_bad_free(p, lr),
+    }
+    0
 }
 
 /// Rebuild the pool's shadow from its own metadata, and check the metadata on the way
@@ -837,7 +1033,7 @@ pub unsafe extern "aapcs" fn exit_hook_crash() {
 /// Harness exit hook: final pool check, then crash if any hard violation was seen.
 pub unsafe fn on_exit() {
     if ENABLED {
-        let pools: Vec<u32> = POOLS.keys().copied().collect();
+        let pools: Vec<u32> = if REPLACE { Vec::new() } else { POOLS.keys().copied().collect() };
         for p in pools {
             resync(p, "exit");
         }
