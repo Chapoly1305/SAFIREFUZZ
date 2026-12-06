@@ -18,12 +18,13 @@
 //! * report detail (wiki EMU-3074): every block allocated in the execution is recorded (sequence
 //!   number, range, requested size, alloc/free caller = guest LR at the hook), and each report is
 //!   followed by `==ASAN==   block:` / `freed:` lines for the nearest block and, for mem* and
-//!   ldm/stm accesses, a `range:` line listing every region the access crosses. In pool mode a
-//!   block's range is the allocator block including its 8-byte header.
+//!   ldm/stm accesses, a `range:` line listing every region the access crosses. A block's range
+//!   is its usable bytes (pool mode: returned pointer to the end of the allocator block, header
+//!   excluded); a zero-size freed block contains its own start address.
 //! * `NN_ASAN_ALLOC=replace` (wiki EMU-3076): alloc/free served from a sanitizer-owned arena in
 //!   the firmware pool's own region, with redzones and a FIFO quarantine (LibAFL default frontend
 //!   logic); reports `use-after-free` (region `quarantine`) and overflows into a `redzone`. In
-//!   this mode a block's range is the usable bytes the firmware's allocator would have given.
+//!   this mode a block's usable bytes are what the firmware's allocator would have given.
 //! * free checks (wiki EMU-3075): freeing a pointer that is not a live block is reported as
 //!   `double-free` (pointer of a block freed earlier in the execution) or `invalid-free`.
 //!
@@ -181,7 +182,8 @@ static mut ALLOCS: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
 struct Block {
     /// allocation number, from 1 per execution
     seq: u32,
-    /// block range shown in reports: pool mode = allocator block incl. its 8-byte header
+    /// block range shown in reports: the usable bytes (pool mode: from the returned pointer to
+    /// the end of the allocator block; replace mode: what the firmware allocator would give)
     a: u32,
     b: u32,
     /// pointer returned to the firmware
@@ -490,9 +492,12 @@ unsafe fn live_containing(b: u32) -> Option<usize> {
     LIVE.values().copied().find(|&i| b >= BLOCKS[i].a && b < BLOCKS[i].b)
 }
 
-/// most recently freed block whose range contains `b`
+/// most recently freed block whose range contains `b` (a zero-size block contains its start)
 unsafe fn freed_containing(b: u32) -> Option<usize> {
-    (0..BLOCKS.len()).rev().find(|&i| BLOCKS[i].free_seq != 0 && b >= BLOCKS[i].a && b < BLOCKS[i].b)
+    (0..BLOCKS.len()).rev().find(|&i| {
+        let k = BLOCKS[i];
+        k.free_seq != 0 && b >= k.a && (b < k.b || b == k.a)
+    })
 }
 
 /// `own` = the block the access belongs to (its bytes are `ok`, not `block#`)
@@ -772,11 +777,12 @@ unsafe extern "aapcs" fn alloc_exit_hook(ret: u32) {
     POOLS.entry(PENDING_POOL).or_insert(PENDING_FAMILY);
     if ret != 0 {
         REQ.insert(ret, PENDING_REQ);
-        // the allocator's block header {size incl. header, next} sits right before the pointer
+        // the allocator's block header {size incl. header, next} sits right before the pointer;
+        // the block shown in reports is its usable part [ret, header + size)
         let hdr = ret.wrapping_sub(8);
         let bsz = if in_ram(hdr) && ret % 4 == 0 { rd32(hdr) } else { 0 };
         let end = if bsz >= 8 && in_ram(hdr.wrapping_add(bsz - 1)) { hdr + bsz } else { ret };
-        track_alloc(ret, hdr, end, PENDING_REQ, PENDING_LR);
+        track_alloc(ret, ret, end, PENDING_REQ, PENDING_LR);
     }
     resync(PENDING_POOL, "alloc");
 }
