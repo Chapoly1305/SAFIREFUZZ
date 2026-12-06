@@ -14,6 +14,7 @@ pub mod asan;
 pub mod nn_profile;
 pub mod engine;
 pub mod handlers;
+pub mod hang;
 pub mod harness;
 pub mod signals;
 #[macro_use]
@@ -149,6 +150,8 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
 
             if let Some(input_val) = input_opt {
                 engine::init(&engine::BINARY).unwrap();
+                // hang signature / engine timeout in single-input mode (wiki EMU-3077)
+                hang::init_single_input(bin_path);
 
                 let input_path = input_val;
                 let md = metadata(input_path).unwrap();
@@ -181,12 +184,15 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
                         }
 
                         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        hang::arm_timer();
                         let ret = engine::start_execution(engine::ENTRY, &engine::FUZZ_INPUT[..]);
+                        hang::disarm_timer();
                         if ret == 3 {
                             println!("[!] Timeout reported");
                         } else if ret == 1 {
                             println!("[!] Crash reported");
                         }
+                        hang::after_run(ret, &engine::FUZZ_INPUT[..]);
                         engine::NUM_EXECS += 1;
 
                         #[cfg(feature = "full_trace")]
@@ -258,13 +264,16 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
                                 engine::START_TIME = SystemTime::now();
                                 engine::NUM_EXECS = 0;
                             }
+                            hang::arm_timer();
                             let ret =
                                 engine::start_execution(engine::ENTRY, &engine::FUZZ_INPUT[..]);
+                            hang::disarm_timer();
                             if ret == 3 {
                                 println!("[!] Timeout reported");
                             } else if ret == 1 {
                                 println!("[!] Crash reported");
                             }
+                            hang::after_run(ret, &engine::FUZZ_INPUT[..]);
                             engine::NUM_EXECS += 1;
                         }
                         println!(

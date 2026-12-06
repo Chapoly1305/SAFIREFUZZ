@@ -130,6 +130,9 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
             let base = 0;
             let offset = target_bb_addr - base;
 
+            // block-entry counter (watchdog oracle / hang diagnosis, wiki EMU-3077; off by default)
+            RECOMPILED_CODE_TOP += crate::hang::emit_prologue(RECOMPILED_CODE_TOP, target_bb_addr);
+
             #[cfg(feature = "dbg_prints")]
             println!(
                 "[!] NEW BASIC BLOCK TO BE LOCATED AT {:#x} (orig: {:#x})",
@@ -756,6 +759,15 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
 
                         let mut shell_code: Vec<u8> = Vec::new();
 
+                        // hang diagnosis: shadow call stack push of the callee entry
+                        if crate::hang::DIAG {
+                            let tmp_op = arm_detail.operands().next().unwrap();
+                            RECOMPILED_CODE_TOP += crate::hang::emit_call_push(
+                                RECOMPILED_CODE_TOP,
+                                get_cs_op_reg(tmp_op) as u32,
+                            );
+                        }
+
                         // save cond flags from APSR
                         shell_code.extend(&BRANCH_PREAMBLE_BYTES);
 
@@ -843,6 +855,7 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
                         RECOMPILED_CODE_TOP += len as u32 + 4;
                         // the guest return address of this call, for alloc/free caller reports
                         crate::asan::note_ret_site(RECOMPILED_CODE_TOP, (curr_addr + 4) as u32);
+                        RECOMPILED_CODE_TOP += crate::hang::emit_call_pop(RECOMPILED_CODE_TOP);
                     } else if insn_id == ArmInsn::ARM_INS_BLX as u32
                         || (insn_id == ArmInsn::ARM_INS_BX as u32 && !op.contains("lr"))
                     {
@@ -919,6 +932,8 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
                                 RECOMPILED_CODE_TOP,
                                 (curr_addr + i.bytes().len()) as u32,
                             );
+                            crate::hang::note_blx(curr_addr as u32);
+                            RECOMPILED_CODE_TOP += crate::hang::emit_call_pop(RECOMPILED_CODE_TOP);
                         } else {
                             shell_code
                                 .append(&mut ks.asm(format!("bx {}", blx_reg), 0).unwrap().bytes);
@@ -1505,6 +1520,9 @@ unsafe fn resolve_blx(mut target: u32, orig_addr: u32, _pc: u32) -> u32 {
     // log LR
     ptr::copy_nonoverlapping(&orig_addr as *const u32, RECOMPILED_CODE as *mut u32, 1);
 
+    // hang diagnosis: a blx pushes its callee on the shadow call stack
+    crate::hang::on_dyn_branch(orig_addr, target);
+
     // assume thumb
     target &= 0xfffffffe;
 
@@ -1696,6 +1714,7 @@ unsafe fn resolve_ld_pc(jump_table_entry: u32, mut target: u32, _pc: u32) {
 /// Resets the state and jumps into target code. Gets called each fuzzing iteration.
 pub unsafe fn start_execution(entry_point: u32, input: &[u8]) -> u32 {
     harness::reset();
+    crate::hang::reset();
 
     FUZZ_INPUT = (*input).to_vec();
     FUZZ_LEN = FUZZ_INPUT.len() as _;
@@ -1731,6 +1750,7 @@ pub unsafe fn start_execution(entry_point: u32, input: &[u8]) -> u32 {
 /// Initializes the engine state, e.g., by mapping memory regions and populating global vars.
 pub unsafe fn init(code: &[u8]) -> Result<(), String> {
     harness::set_hooks();
+    crate::hang::configure();
 
     // init static ptrs
     TRACE_FN_PTR = trace as *const fn() as u32;
@@ -1849,6 +1869,8 @@ pub unsafe fn init(code: &[u8]) -> Result<(), String> {
         // redzone sanitizer: shared check routine at the end of the rewritten-code area (the
         // start is reserved: the entry block must be the first block at RECOMPILED_CODE + 32)
         crate::asan::install(ks, RECOMPILED_CODE + (code_len * 10) as u32 - 0x400);
+        // hang/watchdog host-call routines (only when counting is on)
+        crate::hang::install(ks, RECOMPILED_CODE + (code_len * 10) as u32 - 0x300);
 
         ENTRY = harness::ENTRY;
         START_TIME = SystemTime::now();

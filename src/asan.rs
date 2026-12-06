@@ -63,6 +63,7 @@ pub const K_QUAR: u8 = 0xfd;
 /// report kinds that are not shadow values (report keys only)
 const R_DOUBLE_FREE: u8 = 0xf0;
 const R_INVALID_FREE: u8 = 0xf1;
+const R_WDT: u8 = 0xf2;
 
 pub fn kind_name(k: u8) -> &'static str {
     match k {
@@ -393,6 +394,13 @@ unsafe fn record(pc: u32, kind: u8, write: bool, soft: bool) -> bool {
         return VERBOSE;
     }
     false
+}
+
+/// Watchdog oracle (wiki EMU-3077, `hang.rs`): `count` blocks without a WDT reload, hard.
+pub unsafe fn report_wdt(count: u64, pc: u32) {
+    if record(pc, R_WDT, false, false) {
+        eprintln!("==ASAN== wdt-starve count={} pc={:#x} region=wdt", count, pc);
+    }
 }
 
 /// Free checks (wiki EMU-3075), called before the firmware's free runs. `p` is not a live block:
