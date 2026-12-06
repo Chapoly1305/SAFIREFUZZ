@@ -100,6 +100,9 @@ static mut CFG: Option<Config> = None;
 const SHADOW_SLACK: usize = 16;
 const SHADOW_MAX: usize = 0x40000 + SHADOW_SLACK;
 pub static mut SHADOW: [u8; SHADOW_MAX] = [0; SHADOW_MAX];
+// shadow offsets written since the last reset: reset clears only [DIRTY_LO, DIRTY_HI)
+static mut DIRTY_LO: usize = 0;
+static mut DIRTY_HI: usize = SHADOW_MAX;
 
 #[derive(Clone, Copy)]
 struct Site {
@@ -197,7 +200,12 @@ pub unsafe fn reset() {
         return;
     }
     let cfg = CFG.as_ref().unwrap();
-    ptr::write_bytes(SHADOW.as_mut_ptr(), 0, cfg.ram_size as usize + SHADOW_SLACK);
+    let _ = cfg;
+    if DIRTY_LO < DIRTY_HI {
+        ptr::write_bytes(SHADOW.as_mut_ptr().add(DIRTY_LO), 0, DIRTY_HI - DIRTY_LO);
+    }
+    DIRTY_LO = usize::MAX;
+    DIRTY_HI = 0;
     for i in 0..STATIC_REGIONS.len() {
         let (s, l, k) = STATIC_REGIONS[i];
         poison(s, l, k);
@@ -225,11 +233,13 @@ pub unsafe fn poison(start: u32, len: u32, kind: u8) {
     let lo = start.max(cfg.ram_base);
     let hi = (start as u64 + len as u64).min(cfg.ram_base as u64 + cfg.ram_size as u64) as u32;
     if lo < hi {
-        ptr::write_bytes(
-            SHADOW.as_mut_ptr().add((lo - cfg.ram_base) as usize),
-            kind,
-            (hi - lo) as usize,
-        );
+        let off = (lo - cfg.ram_base) as usize;
+        let n = (hi - lo) as usize;
+        ptr::write_bytes(SHADOW.as_mut_ptr().add(off), kind, n);
+        if kind != K_OK {
+            DIRTY_LO = DIRTY_LO.min(off);
+            DIRTY_HI = DIRTY_HI.max(off + n);
+        }
     }
 }
 
@@ -311,22 +321,34 @@ pub unsafe extern "aapcs" fn slow_check(addr: u32, size: u32, site: u32) {
     }
 }
 
-unsafe fn check_range(write: bool, addr: u32, n: u32, pc: u32, note: &str) {
+/// Interceptor context, formatted only when a violation is reported.
+#[derive(Clone, Copy)]
+enum MemOp {
+    Copy { dst: u32, src: u32, n: u32 },
+    Set { dst: u32, n: u32 },
+}
+
+unsafe fn check_range(write: bool, addr: u32, n: u32, pc: u32, op: MemOp) {
     if n == 0 || IN_ALLOC > 0 {
         return;
     }
     let cfg = CFG.as_ref().unwrap_unchecked();
-    for i in 0..n {
-        let b = addr.wrapping_add(i);
-        if !in_ram(b) {
-            continue;
-        }
-        let k = SHADOW[(b - cfg.ram_base) as usize];
-        if k != K_OK {
-            let note = format!("{} off={:#x}", note, i);
-            report(write, b, n, pc, k, &note);
-            return;
-        }
+    // clip [addr, addr+n) to RAM and scan that shadow slice
+    let lo = addr.max(cfg.ram_base);
+    let hi = (addr as u64 + n as u64).min(cfg.ram_base as u64 + cfg.ram_size as u64) as u32;
+    if lo >= hi {
+        return;
+    }
+    let off = (lo - cfg.ram_base) as usize;
+    let sh = &SHADOW[off..off + (hi - lo) as usize];
+    if let Some(i) = sh.iter().position(|&k| k != K_OK) {
+        let b = lo + i as u32;
+        let note = match op {
+            MemOp::Copy { dst, src, n } => format!("(memcpy dst={:#x} src={:#x} n={})", dst, src, n),
+            MemOp::Set { dst, n } => format!("(memset dst={:#x} n={})", dst, n),
+        };
+        let note = format!("{} off={:#x}", note, b - addr);
+        report(write, b, n, pc, sh[i], &note);
     }
 }
 
@@ -358,14 +380,13 @@ unsafe fn caller_pc(lr: u32) -> u32 {
 
 unsafe extern "aapcs" fn memcpy_hook(dst: u32, src: u32, n: u32, lr: u32) {
     let pc = caller_pc(lr);
-    let note = format!("(memcpy dst={:#x} src={:#x} n={})", dst, src, n);
-    check_range(false, src, n, pc, &note);
-    check_range(true, dst, n, pc, &note);
+    let op = MemOp::Copy { dst, src, n };
+    check_range(false, src, n, pc, op);
+    check_range(true, dst, n, pc, op);
 }
 
 unsafe extern "aapcs" fn memset_hook(dst: u32, _v: u32, n: u32, lr: u32) {
-    let note = format!("(memset dst={:#x} n={})", dst, n);
-    check_range(true, dst, n, caller_pc(lr), &note);
+    check_range(true, dst, n, caller_pc(lr), MemOp::Set { dst, n });
 }
 
 // ---- pool allocator hooks -----------------------------------------------------------------
