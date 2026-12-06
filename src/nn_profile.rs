@@ -20,6 +20,19 @@
 //! `NN_ASAN` (default 1), `NN_ASAN_HALT`, `NN_ASAN_SOFT_CRASH`, `NN_ASAN_NOCOV` (default 0),
 //! `NN_ASAN_IGNORE` (comma-separated hex PCs). Older `SF_*` / `KHOST_*` names are still read as
 //! fallbacks.
+//!
+//! Added by wiki EMU-3074..3077 (same names and defaults in both runtimes):
+//! * `NN_ASAN_ALLOC` = `pool` (default: keep the firmware's own pool allocator, shadow rebuilt in
+//!   the alloc/free hooks) or `replace` (the hooks serve requests from a sanitizer-owned arena with
+//!   left/right redzones and a FIFO quarantine; changes the memory layout relative to the device,
+//!   for bug finding only, not for reproducing layout-dependent exploit chains);
+//! * `NN_ASAN_REDZONE` = redzone bytes on each side of a block in `replace` mode (default 16);
+//! * `NN_ASAN_QUARANTINE` = quarantine size in bytes in `replace` mode (default 4096);
+//! * `NN_HANG_SIG` (default 1): on a timeout, print a stable hang signature (stuck-loop PCs and
+//!   the call stack) so hangs cluster;
+//! * `NN_WDT_INSNS` (default 0 = off): watchdog oracle; a run that executes this many guest
+//!   instructions (or basic blocks, per engine; disclosed in the wiki) without a write of the
+//!   reload value to an nRF52 `WDT->RR[n]` register is reported as `wdt-starve`.
 
 use libafl::executors::ExitKind;
 
