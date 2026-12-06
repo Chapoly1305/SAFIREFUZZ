@@ -65,6 +65,8 @@ pub const K_QUAR: u8 = 0xfd;
 const R_DOUBLE_FREE: u8 = 0xf0;
 const R_INVALID_FREE: u8 = 0xf1;
 const R_WDT: u8 = 0xf2;
+/// mem* length larger than RAM, or running past the RAM end from inside RAM (wiki EMU-3508)
+const R_WILD: u8 = 0xf4;
 
 pub fn kind_name(k: u8) -> &'static str {
     match k {
@@ -640,18 +642,27 @@ pub unsafe extern "aapcs" fn slow_check(addr: u32, size: u32, site: u32) {
         Some(s) => *s,
         None => Site { pc: site, size, write: false, multi: false },
     };
-    for i in 0..size {
-        let b = addr.wrapping_add(i);
-        if !in_ram(b) {
-            continue;
-        }
-        let k = SHADOW[(b - cfg.ram_base) as usize];
-        if k != K_OK {
-            let range = if s.multi { Some((addr, size)) } else { None };
-            report(s.write, b, size, s.pc, k, "", range);
-            return;
-        }
+    if let Some(b) = first_bad(cfg, addr, size) {
+        let range = if s.multi { Some((addr, size)) } else { None };
+        report(s.write, b, size, s.pc, SHADOW[(b - cfg.ram_base) as usize], "", range);
     }
+}
+
+/// The byte to report in `[addr, addr+n)` clipped to RAM: the first byte of a hard kind, else
+/// the first soft byte. A soft byte no longer hides a hard byte later in the same access
+/// (wiki EMU-3508; same rule in the Khost fork's `first_bad`).
+unsafe fn first_bad(cfg: &Config, addr: u32, n: u32) -> Option<u32> {
+    let lo = addr.max(cfg.ram_base);
+    let hi = (addr as u64 + n as u64).min(cfg.ram_base as u64 + cfg.ram_size as u64) as u32;
+    if lo >= hi {
+        return None;
+    }
+    let off = (lo - cfg.ram_base) as usize;
+    let sh = &SHADOW[off..off + (hi - lo) as usize];
+    sh.iter()
+        .position(|&k| k != K_OK && k != K_SOFT)
+        .or_else(|| sh.iter().position(|&k| k == K_SOFT))
+        .map(|i| lo + i as u32)
 }
 
 /// Interceptor context, formatted only when a violation is reported.
@@ -666,22 +677,42 @@ unsafe fn check_range(write: bool, addr: u32, n: u32, pc: u32, op: MemOp) {
         return;
     }
     let cfg = CFG.as_ref().unwrap_unchecked();
-    // clip [addr, addr+n) to RAM and scan that shadow slice
-    let lo = addr.max(cfg.ram_base);
-    let hi = (addr as u64 + n as u64).min(cfg.ram_base as u64 + cfg.ram_size as u64) as u32;
-    if lo >= hi {
+    let note = |op: MemOp| match op {
+        MemOp::Copy { dst, src, n } => format!("(memcpy dst={:#x} src={:#x} n={})", dst, src, n),
+        MemOp::Set { dst, n } => format!("(memset dst={:#x} n={})", dst, n),
+    };
+    // a length larger than RAM, or a range that starts in RAM and runs past its end, cannot be
+    // a valid object: a hard wild-length report, same name and fields as the Khost fork
+    let ram_end = cfg.ram_base as u64 + cfg.ram_size as u64;
+    if n > cfg.ram_size || (in_ram(addr) && addr as u64 + n as u64 > ram_end) {
+        report_wild(write, addr, n, pc, &note(op));
         return;
     }
-    let off = (lo - cfg.ram_base) as usize;
-    let sh = &SHADOW[off..off + (hi - lo) as usize];
-    if let Some(i) = sh.iter().position(|&k| k != K_OK) {
-        let b = lo + i as u32;
-        let note = match op {
-            MemOp::Copy { dst, src, n } => format!("(memcpy dst={:#x} src={:#x} n={})", dst, src, n),
-            MemOp::Set { dst, n } => format!("(memset dst={:#x} n={})", dst, n),
-        };
-        let note = format!("{} off={:#x}", note, b - addr);
-        report(write, b, n, pc, sh[i], &note, Some((addr, n)));
+    if let Some(b) = first_bad(cfg, addr, n) {
+        let note = format!("{} off={:#x}", note(op), b - addr);
+        report(write, b, n, pc, SHADOW[(b - cfg.ram_base) as usize], &note, Some((addr, n)));
+    }
+}
+
+/// wild-length report (wiki EMU-3508): region `huge` = length larger than RAM, `ram-end` =
+/// starts in RAM and runs past its end. Hard.
+unsafe fn report_wild(write: bool, addr: u32, n: u32, pc: u32, note: &str) {
+    if IN_ALLOC > 0 || IGNORE.contains(&pc) {
+        return;
+    }
+    let cfg = CFG.as_ref().unwrap_unchecked();
+    if record(pc, R_WILD, write, false) {
+        eprintln!(
+            "==ASAN== wild-length addr={:#010x} size={} pc={:#x} region={} {}",
+            addr,
+            n,
+            pc,
+            if n > cfg.ram_size { "huge" } else { "ram-end" },
+            note
+        );
+    }
+    if HALT {
+        exit_hook_crash();
     }
 }
 
@@ -714,8 +745,10 @@ unsafe fn caller_pc(lr: u32) -> u32 {
 unsafe extern "aapcs" fn memcpy_hook(dst: u32, src: u32, n: u32, lr: u32) {
     let pc = caller_pc(lr);
     let op = MemOp::Copy { dst, src, n };
-    check_range(false, src, n, pc, op);
+    // destination first: since EMU-3508 a source range that crosses from a soft into a hard
+    // redzone is a hard read; checking dst first keeps a hard write as the first report
     check_range(true, dst, n, pc, op);
+    check_range(false, src, n, pc, op);
 }
 
 unsafe extern "aapcs" fn memset_hook(dst: u32, _v: u32, n: u32, lr: u32) {
