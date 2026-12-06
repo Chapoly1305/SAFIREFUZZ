@@ -20,6 +20,8 @@
 //!   followed by `==ASAN==   block:` / `freed:` lines for the nearest block and, for mem* and
 //!   ldm/stm accesses, a `range:` line listing every region the access crosses. In pool mode a
 //!   block's range is the allocator block including its 8-byte header.
+//! * free checks (wiki EMU-3075): freeing a pointer that is not a live block is reported as
+//!   `double-free` (pointer of a block freed earlier in the execution) or `invalid-free`.
 //!
 //! Shadow granularity is 1:1 (one shadow byte per RAM byte), not ASan's 8:1: MCU RAM is small
 //! (64 KB on nRF52832) and pool blocks are only 4-byte aligned, so an 8-byte granule could not
@@ -52,6 +54,9 @@ pub const K_HEADER: u8 = 0xfa;
 pub const K_FREE: u8 = 0xfb;
 /// bytes of an allocated block past the size the caller requested
 pub const K_TAIL: u8 = 0xfc;
+/// report kinds that are not shadow values (report keys only)
+const R_DOUBLE_FREE: u8 = 0xf0;
+const R_INVALID_FREE: u8 = 0xf1;
 
 pub fn kind_name(k: u8) -> &'static str {
     match k {
@@ -310,6 +315,28 @@ unsafe fn report(
         return;
     }
     let soft = kind == K_SOFT && !SOFT_CRASH;
+    if record(pc, kind, write, soft) {
+        let region = owner_of(addr);
+        eprintln!(
+            "==ASAN== {} addr={:#010x} size={} pc={:#x} region={}{}{}{}",
+            if write { "oob-write" } else { "oob-read" },
+            addr,
+            size,
+            pc,
+            kind_name(kind),
+            region,
+            if note.is_empty() { "" } else { " " },
+            note
+        );
+        print_detail(addr, range);
+    }
+    if HALT && !soft {
+        exit_hook_crash();
+    }
+}
+
+/// Count a hit; true if (pc, kind, write) is new in this execution and verbose output is on.
+unsafe fn record(pc: u32, kind: u8, write: bool, soft: bool) -> bool {
     if soft {
         SOFT_HITS += 1;
     } else {
@@ -324,23 +351,36 @@ unsafe fn report(
             let idx = (h >> 19) as usize % crate::engine::COV_AREA_PTR.len();
             crate::engine::COV_AREA_PTR[idx] = crate::engine::COV_AREA_PTR[idx].wrapping_add(1);
         }
-        if VERBOSE {
-            let region = owner_of(addr);
-            eprintln!(
-                "==ASAN== {} addr={:#010x} size={} pc={:#x} region={}{}{}{}",
-                if write { "oob-write" } else { "oob-read" },
-                addr,
-                size,
-                pc,
-                kind_name(kind),
-                region,
-                if note.is_empty() { "" } else { " " },
-                note
-            );
-            print_detail(addr, range);
-        }
+        return VERBOSE;
     }
-    if HALT && !soft {
+    false
+}
+
+/// Free checks (wiki EMU-3075), called before the firmware's free runs. `p` is not a live block:
+/// double free if it is the pointer of a block freed earlier in this execution, else invalid.
+/// Hard report; the run ends as a crash at its exit hook (or at once with `NN_ASAN_HALT=1`).
+/// The firmware's own free ignores pointers that are not on its allocated list, so the call is
+/// left to run.
+unsafe fn report_bad_free(p: u32, lr: u32) {
+    if IN_ALLOC > 0 || IGNORE.contains(&lr) {
+        return;
+    }
+    let double = (0..BLOCKS.len()).rev().any(|i| BLOCKS[i].user == p && BLOCKS[i].free_seq != 0);
+    let kind = if double { R_DOUBLE_FREE } else { R_INVALID_FREE };
+    if record(lr, kind, true, false) {
+        if double {
+            eprintln!("==ASAN== double-free addr={:#010x} pc={:#x} region=freed", p, lr);
+        } else {
+            eprintln!(
+                "==ASAN== invalid-free addr={:#010x} pc={:#x} region={}",
+                p,
+                lr,
+                label_of(p, None).name()
+            );
+        }
+        print_block(p);
+    }
+    if HALT {
         exit_hook_crash();
     }
 }
@@ -696,8 +736,8 @@ unsafe extern "aapcs" fn alloc_exit_hook(ret: u32) {
 
 unsafe extern "aapcs" fn free_entry_hook(pool: u32, p: u32, lr: u32) {
     let lr = guest_lr(lr);
-    if p != 0 {
-        track_free(p, lr);
+    if p != 0 && !track_free(p, lr) {
+        report_bad_free(p, lr);
     }
     IN_ALLOC += 1;
     PENDING_POOL = pool;
