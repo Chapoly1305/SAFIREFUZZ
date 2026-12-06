@@ -8,10 +8,12 @@
 //! * scheduler: `IndexesLenTimeMinimizerScheduler(QueueScheduler)`;
 //! * observer: `HitcountsMapObserver` over the engine map, plus `TimeObserver`;
 //! * corpus feedback: `MaxMapFeedback` (tracking indexes) or `TimeFeedback`;
-//! * objective: crash or timeout that also sets a new entry in a separate `crash_edges` map
-//!   (AFL-style deduplication). Hard sanitizer reports end the run as a crash. New sanitizer
-//!   sites are added to the coverage map by both runtimes, so a new report site is a new crash
-//!   edge;
+//! * objective: a crash that sets a new entry in its own `crash_edges` map, or a timeout that
+//!   sets a new entry in its own `timeout_edges` map (AFL-style deduplication with one virgin map
+//!   per class; nn-profile-1 shared one map, so a hang saved first hid every later crash on the
+//!   same path, wiki EMU-3506). Hard sanitizer reports end the run as a crash, also when the run
+//!   then times out. New sanitizer sites are added to the coverage map by both runtimes, so a new
+//!   report site is a new crash edge;
 //! * timeout: `NN_TIMEOUT_MS` (default 1000) for both the engine's own timer and the
 //!   `TimeoutExecutor`;
 //! * RNG: `NN_SEED` + core id; without `NN_SEED`, `current_nanos()` (printed either way).
@@ -37,7 +39,7 @@
 use libafl::executors::ExitKind;
 
 /// sha256 of this file is recorded in the wiki: both forks must carry the same bytes
-pub const PROFILE_ID: &str = "nn-profile-1";
+pub const PROFILE_ID: &str = "nn-profile-2";
 
 fn env_any(names: &[&str]) -> Option<String> {
     names.iter().find_map(|n| std::env::var(n).ok())
@@ -104,20 +106,25 @@ macro_rules! nn_fuzz_client {
             ::libafl::feedbacks::MaxMapFeedback::new_tracking(&feedback_state, &edges_observer, true, false),
             ::libafl::feedbacks::TimeFeedback::new_with_observer(&time_observer)
         );
-        let objective_state = ::libafl::feedbacks::MapFeedbackState::new("crash_edges", $map_size);
-        let objective = feedback_and_fast!(
-            feedback_or_fast!(
+        // one dedup map per objective class (nn-profile-2, wiki EMU-3506)
+        let crash_state = ::libafl::feedbacks::MapFeedbackState::new("crash_edges", $map_size);
+        let timeout_state = ::libafl::feedbacks::MapFeedbackState::new("timeout_edges", $map_size);
+        let objective = feedback_or_fast!(
+            feedback_and_fast!(
                 ::libafl::feedbacks::CrashFeedback::new(),
-                ::libafl::feedbacks::TimeoutFeedback::new()
+                ::libafl::feedbacks::MaxMapFeedback::new(&crash_state, &edges_observer)
             ),
-            ::libafl::feedbacks::MaxMapFeedback::new(&objective_state, &edges_observer)
+            feedback_and_fast!(
+                ::libafl::feedbacks::TimeoutFeedback::new(),
+                ::libafl::feedbacks::MaxMapFeedback::new(&timeout_state, &edges_observer)
+            )
         );
         let mut state = $state.unwrap_or_else(|| {
             ::libafl::state::StdState::new(
                 ::libafl::bolts::rands::StdRand::with_seed($crate::nn_profile::seed($core)),
                 ::libafl::corpus::OnDiskCorpus::new(work_dir.join("queue")).unwrap(),
                 ::libafl::corpus::OnDiskCorpus::new(work_dir.join("crashes")).unwrap(),
-                tuple_list!(feedback_state, objective_state),
+                tuple_list!(feedback_state, crash_state, timeout_state),
             )
         });
         let token_file: Option<&str> = $token_file;
