@@ -19,7 +19,7 @@ use std::io::Error;
 use std::time::SystemTime;
 
 // ENGINE GLOBALS
-const MAP_SIZE: usize = 8 * 1024;
+pub const MAP_SIZE: usize = 8 * 1024;
 pub static mut COV_AREA_PTR: [u8; MAP_SIZE] = [0; MAP_SIZE];
 static mut PREVIOUS_PC: usize = 0;
 pub static mut LR: u32 = 0;

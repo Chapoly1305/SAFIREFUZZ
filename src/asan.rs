@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // ---- shadow kinds -------------------------------------------------------------------------
 pub const K_OK: u8 = 0;
 /// harness-declared soft region (e.g. RX buffer bytes past the declared frame length):
-/// reported and fed back as coverage, but not a crash unless `SF_ASAN_SOFT_CRASH=1`
+/// reported and fed back as coverage, but not a crash unless `NN_ASAN_SOFT_CRASH=1`
 pub const K_SOFT: u8 = 0xf8;
 /// harness-declared hard redzone (e.g. past the end of a fixed buffer)
 pub const K_REDZONE: u8 = 0xf9;
@@ -118,12 +118,12 @@ struct ReportKey {
     write: bool,
 }
 
-/// runtime switch (`SF_ASAN=0` disables instrumentation entirely, for overhead baselines)
+/// runtime switch (`NN_ASAN=0` disables instrumentation entirely, for overhead baselines)
 pub static mut ENABLED: bool = false;
 static mut HALT: bool = false;
 static mut VERBOSE: bool = false;
 static mut SOFT_CRASH: bool = false;
-/// `SF_ASAN_NOCOV=1`: no coverage feedback for violation sites (differential tests against an
+/// `NN_ASAN_NOCOV=1`: no coverage feedback for violation sites (differential tests against an
 /// uninstrumented run compare coverage hashes)
 static mut NOCOV: bool = false;
 static mut IGNORE: BTreeSet<u32> = BTreeSet::new();
@@ -152,18 +152,25 @@ pub static mut N_SKIP_SP: u32 = 0;
 pub static mut N_SKIP_PC: u32 = 0;
 pub static mut N_SKIP_OTHER: u32 = 0;
 
+/// `NN_<name>` (shared with the Khost fork, wiki EMU-3069), then the older `SF_<name>`
+fn env_get(name: &str) -> Option<String> {
+    std::env::var(format!("NN_{}", name))
+        .or_else(|_| std::env::var(format!("SF_{}", name)))
+        .ok()
+}
+
 fn env_on(name: &str) -> bool {
-    std::env::var(name).map(|v| v == "1").unwrap_or(false)
+    env_get(name).map(|v| v == "1").unwrap_or(false)
 }
 
 /// Called by the harness from `set_hooks` (before `engine::init` assembles anything).
 pub unsafe fn configure(cfg: Config) {
-    ENABLED = std::env::var("SF_ASAN").map(|v| v != "0").unwrap_or(true);
-    HALT = env_on("SF_ASAN_HALT");
-    VERBOSE = env_on("SF_ASAN_VERBOSE");
-    SOFT_CRASH = env_on("SF_ASAN_SOFT_CRASH");
-    NOCOV = env_on("SF_ASAN_NOCOV");
-    if let Ok(list) = std::env::var("SF_ASAN_IGNORE") {
+    ENABLED = env_get("ASAN").map(|v| v != "0").unwrap_or(true);
+    HALT = env_on("ASAN_HALT");
+    VERBOSE = env_on("ASAN_VERBOSE");
+    SOFT_CRASH = env_on("ASAN_SOFT_CRASH");
+    NOCOV = env_on("ASAN_NOCOV");
+    if let Some(list) = env_get("ASAN_IGNORE") {
         for s in list.split(',') {
             let s = s.trim().trim_start_matches("0x");
             if let Ok(v) = u32::from_str_radix(s, 16) {

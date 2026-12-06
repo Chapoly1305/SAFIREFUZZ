@@ -10,6 +10,8 @@
 #![feature(slice_internals)]
 
 pub mod asan;
+#[macro_use]
+pub mod nn_profile;
 pub mod engine;
 pub mod handlers;
 pub mod harness;
@@ -18,7 +20,6 @@ pub mod signals;
 pub mod utils;
 
 use clap::{App, Arg};
-use core::time::Duration;
 use std::fs::metadata;
 use std::fs::File;
 use std::io::Read;
@@ -30,30 +31,15 @@ use svd_parser as svd;
 
 use libafl::{
     bolts::{
-        current_nanos,
         launcher::Launcher,
         os::Cores,
-        rands::StdRand,
         shmem::{ShMemProvider, StdShMemProvider},
-        tuples::{tuple_list, Merge},
         AsSlice,
     },
-    corpus::{Corpus, OnDiskCorpus},
     events::EventConfig,
-    executors::{inprocess::InProcessExecutor, ExitKind, TimeoutExecutor},
-    feedback_or, feedback_or_fast,
-    feedbacks::{CrashFeedback, MapFeedbackState, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
-    fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
     monitors::MultiMonitor,
-    mutators::{
-        scheduled::{havoc_mutations, tokens_mutations, StdScheduledMutator},
-        Tokens,
-    },
-    observers::{StdMapObserver, TimeObserver},
-    schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
-    stages::mutational::StdMutationalStage,
-    state::{HasCorpus, HasMetadata, StdState},
+    state::StdState,
     Error,
 };
 
@@ -336,109 +322,30 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
         input_dir = "./corpus";
     }
 
-    let mut run_client = |state: Option<StdState<_, _, _, _, _>>,
-                          mut restarting_mgr,
-                          _size: usize| {
-        let corpus_dirs = &[PathBuf::from(input_dir)];
-        let objective_dir = PathBuf::from("./crashes");
-        let queue_dir = PathBuf::from("./queue");
-
-        // Create an observation channel using the coverage map
-        let edges = unsafe { &mut engine::COV_AREA_PTR };
-        let edges_observer = StdMapObserver::new("edges", edges);
-
-        // Create an observation channel to keep track of the execution time
-        let time_observer = TimeObserver::new("time");
-
-        // The state of the edges feedback.
-        let feedback_state = MapFeedbackState::with_observer(&edges_observer);
-
-        // Feedback to rate the interestingness of an input
-        // This one is composed by two Feedbacks in OR
-        let feedback = feedback_or!(
-            // New maximization map feedback linked to the edges observer and the feedback state
-            MaxMapFeedback::new_tracking(&feedback_state, &edges_observer, true, false),
-            // Time feedback, this one does not need a feedback state
-            TimeFeedback::new_with_observer(&time_observer)
-        );
-
-        let objective = feedback_or_fast!(CrashFeedback::new(), TimeoutFeedback::new());
-
-        let mut state = state.unwrap_or_else(|| {
-            StdState::new(
-                StdRand::with_seed(current_nanos()),
-                // InMemoryCorpus::new(),
-                OnDiskCorpus::new(queue_dir).unwrap(),
-                OnDiskCorpus::new(objective_dir).unwrap(),
-                tuple_list!(feedback_state),
-            )
-        });
-
-        if options.is_present("token-file") && state.metadata().get::<Tokens>().is_none() {
-            println!("[+] Adding tokens to mutator dictionary");
-            state.add_metadata(Tokens::from_file(std::path::Path::new(
-                options.value_of("token-file").unwrap(),
-            ))?);
-        }
-
-        // Setup a basic mutator with a mutational stage
-        let mutator = StdScheduledMutator::new(havoc_mutations().merge(tokens_mutations()));
-        let mut stages = tuple_list!(StdMutationalStage::new(mutator));
-
-        let scheduler = IndexesLenTimeMinimizerScheduler::new(QueueScheduler::new());
-
-        let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
-
-        // The wrapped harness function, calling out to the LLVM-style harness
-        let mut harness = |input: &BytesInput| {
-            let target = input.target_bytes();
-            let buf = target.as_slice();
-            unsafe {
-                let ret = engine::start_execution(engine::ENTRY, buf);
-                match ret {
-                    0 => ExitKind::Ok,
-                    3 => ExitKind::Timeout,
-                    _ => ExitKind::Crash,
+    // shared near-native fuzz client (nn_profile.rs, identical in the Khost fork, wiki EMU-3069)
+    let token_file = options.value_of("token-file");
+    let mut run_client = |state: Option<StdState<_, _, _, _, _>>, restarting_mgr, core: usize| {
+        nn_fuzz_client!(
+            state,
+            restarting_mgr,
+            core,
+            unsafe { &mut engine::COV_AREA_PTR[..] },
+            engine::MAP_SIZE,
+            |input: &BytesInput| {
+                let target = input.target_bytes();
+                let buf = target.as_slice();
+                nn_profile::exit_kind(unsafe { engine::start_execution(engine::ENTRY, buf) } as i32)
+            },
+            input_dir,
+            env::current_dir().unwrap(),
+            token_file,
+            {
+                println!("[*] STARTING FUZZER");
+                unsafe {
+                    engine::init(&engine::BINARY).unwrap();
                 }
             }
-            // ExitKind::Ok
-        };
-
-        // Create the executor for an in-process function with one observer for edge coverage and one for the execution time
-        let mut executor = TimeoutExecutor::new(
-            InProcessExecutor::new(
-                &mut harness,
-                tuple_list!(edges_observer, time_observer),
-                &mut fuzzer,
-                &mut state,
-                &mut restarting_mgr,
-            )?,
-            Duration::from_millis(std::env::var("SF_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000)),
-        );
-
-        println!("[*] STARTING FUZZER");
-
-        // The actual target run starts here.
-        unsafe {
-            engine::init(&engine::BINARY).unwrap();
-        }
-
-        // In case the corpus is empty (on first run), reset
-        if state.corpus().count() < 1 {
-            state
-                .load_initial_inputs_forced(
-                    &mut fuzzer,
-                    &mut executor,
-                    &mut restarting_mgr,
-                    corpus_dirs,
-                )
-                .unwrap_or_else(|_| panic!("Failed to load initial corpus at {:?}", corpus_dirs));
-            println!("We imported {} inputs from disk.", state.corpus().count());
-        }
-
-        // executor.set_timeout(Duration::from_millis(800));
-        fuzzer.fuzz_loop(&mut stages, &mut executor, &mut state, &mut restarting_mgr)?;
-        Ok(())
+        )
     };
 
     match Launcher::builder()
@@ -448,7 +355,7 @@ pub fn main(_: isize, _: *const *const u8) -> isize {
         .run_client(&mut run_client)
         .cores(&cores)
         .broker_port(broker_port)
-        .stdout_file(Some("/dev/null"))
+        .stdout_file(nn_profile::client_stdout())
         .build()
         .launch()
     {
