@@ -25,6 +25,10 @@ static mut PREVIOUS_PC: usize = 0;
 pub static mut LR: u32 = 0;
 pub static mut SP: u32 = 0;
 pub static mut OFFSET: u32 = 0xffffffff;
+/// Set by harnesses that map the firmware image read-only (to catch wild writes into flash).
+/// `resolve_ld_pc` patches jump-table entries in the image in place, so it then lifts write
+/// protection on the entry's page for the one store.
+pub static mut CODE_READ_ONLY: bool = false;
 
 pub static mut START_TIME: SystemTime = SystemTime::UNIX_EPOCH;
 pub static mut NUM_EXECS: u32 = 0;
@@ -1666,7 +1670,17 @@ unsafe fn resolve_ld_pc(jump_table_entry: u32, mut target: u32, _pc: u32) {
             target, _pc, target_bb, jump_table_entry as usize
         );
 
+        // the table lives in the firmware image; with a read-only image (CODE_READ_ONLY) the
+        // store faulted (SIGSEGV in this function)
+        let page = jump_table_entry & !0xfff;
+        let len = (((jump_table_entry + 3) & !0xfff) - page + 0x1000) as usize;
+        if CODE_READ_ONLY {
+            libc::mprotect(page as _, len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
+        }
         ptr::copy_nonoverlapping((&target_bb) as *const u32, jump_table_entry as *mut u32, 1);
+        if CODE_READ_ONLY {
+            libc::mprotect(page as _, len, libc::PROT_READ | libc::PROT_EXEC);
+        }
 
         invalidate_icache(jump_table_entry, jump_table_entry + 8);
         LD_PAD_CACHE[jump_table_entry as usize] = 0x13;
