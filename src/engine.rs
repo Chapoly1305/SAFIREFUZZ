@@ -841,6 +841,8 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
                         );
                         // leave space for when we patch in resolved jumps
                         RECOMPILED_CODE_TOP += len as u32 + 4;
+                        // the guest return address of this call, for alloc/free caller reports
+                        crate::asan::note_ret_site(RECOMPILED_CODE_TOP, (curr_addr + 4) as u32);
                     } else if insn_id == ArmInsn::ARM_INS_BLX as u32
                         || (insn_id == ArmInsn::ARM_INS_BX as u32 && !op.contains("lr"))
                     {
@@ -913,6 +915,10 @@ pub unsafe fn rewrite_bb(target_bb_addr: u32) -> u32 {
                                 len,
                             );
                             RECOMPILED_CODE_TOP += len as u32;
+                            crate::asan::note_ret_site(
+                                RECOMPILED_CODE_TOP,
+                                (curr_addr + i.bytes().len()) as u32,
+                            );
                         } else {
                             shell_code
                                 .append(&mut ks.asm(format!("bx {}", blx_reg), 0).unwrap().bytes);

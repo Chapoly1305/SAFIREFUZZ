@@ -15,6 +15,12 @@
 //!   so an early benign over-read does not hide a later overwrite; the run is reported as a crash
 //!   when it ends.
 //!
+//! * report detail (wiki EMU-3074): every block allocated in the execution is recorded (sequence
+//!   number, range, requested size, alloc/free caller = guest LR at the hook), and each report is
+//!   followed by `==ASAN==   block:` / `freed:` lines for the nearest block and, for mem* and
+//!   ldm/stm accesses, a `range:` line listing every region the access crosses. In pool mode a
+//!   block's range is the allocator block including its 8-byte header.
+//!
 //! Shadow granularity is 1:1 (one shadow byte per RAM byte), not ASan's 8:1: MCU RAM is small
 //! (64 KB on nRF52832) and pool blocks are only 4-byte aligned, so an 8-byte granule could not
 //! separate a block header from the first user bytes. Shadow value 0 = addressable, anything
@@ -109,6 +115,8 @@ struct Site {
     pc: u32,
     size: u32,
     write: bool,
+    /// ldm/stm: the report gets a `range:` line
+    multi: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -141,6 +149,35 @@ static mut POOLS: BTreeMap<u32, usize> = BTreeMap::new();
 static mut REQ: BTreeMap<u32, u32> = BTreeMap::new();
 /// harness regions applied at every reset: (start, len, kind)
 static mut STATIC_REGIONS: Vec<(u32, u32, u8)> = Vec::new();
+
+/// Every block allocated in this execution, live or freed, in allocation order (report detail,
+/// wiki EMU-3074). Capped at `MAX_BLOCKS`; later blocks are not recorded.
+#[derive(Clone, Copy)]
+struct Block {
+    /// allocation number, from 1 per execution
+    seq: u32,
+    /// block range shown in reports: pool mode = allocator block incl. its 8-byte header
+    a: u32,
+    b: u32,
+    /// pointer returned to the firmware
+    user: u32,
+    /// size the caller requested
+    req: u32,
+    /// guest return address of the alloc call
+    lr: u32,
+    /// free number (from 1 per execution) and caller; 0 while live
+    free_seq: u32,
+    free_lr: u32,
+}
+const MAX_BLOCKS: usize = 1 << 16;
+static mut BLOCKS: Vec<Block> = Vec::new();
+/// live user pointer -> index into BLOCKS
+static mut LIVE: BTreeMap<u32, usize> = BTreeMap::new();
+static mut ALLOC_SEQ: u32 = 0;
+static mut FREE_SEQ: u32 = 0;
+static mut PENDING_LR: u32 = 0;
+/// rewritten-code return site of a bl/blx -> guest return address (filled by the rewriter)
+static mut RET_SITES: BTreeMap<u32, u32> = BTreeMap::new();
 
 static mut REPORTED: BTreeSet<ReportKey> = BTreeSet::new();
 pub static mut HARD_HITS: u32 = 0;
@@ -181,9 +218,9 @@ pub unsafe fn configure(cfg: Config) {
     assert!(cfg.ram_size as usize + SHADOW_SLACK <= SHADOW_MAX, "asan: RAM too large for shadow");
     if ENABLED {
         for p in cfg.pools.iter() {
-            crate::utils::register_hook_noreturn(p.alloc_entry, alloc_entry_hook as *const fn());
+            crate::utils::register_hook_noreturn(p.alloc_entry, alloc_entry_shim as *const fn());
             crate::utils::register_hook_noreturn(p.alloc_exit, alloc_exit_hook as *const fn());
-            crate::utils::register_hook_noreturn(p.free_entry, free_entry_hook as *const fn());
+            crate::utils::register_hook_noreturn(p.free_entry, free_entry_shim as *const fn());
             crate::utils::register_hook_noreturn(p.free_exit, free_exit_hook as *const fn());
         }
         for &f in &cfg.memcpy {
@@ -220,6 +257,10 @@ pub unsafe fn reset() {
     IN_ALLOC = 0;
     POOLS.clear();
     REQ.clear();
+    BLOCKS.clear();
+    LIVE.clear();
+    ALLOC_SEQ = 0;
+    FREE_SEQ = 0;
     REPORTED.clear();
     HARD_HITS = 0;
     SOFT_HITS = 0;
@@ -256,7 +297,15 @@ pub unsafe fn unpoison(start: u32, len: u32) {
 
 // ---- reporting ----------------------------------------------------------------------------
 
-unsafe fn report(write: bool, addr: u32, size: u32, pc: u32, kind: u8, note: &str) {
+unsafe fn report(
+    write: bool,
+    addr: u32,
+    size: u32,
+    pc: u32,
+    kind: u8,
+    note: &str,
+    range: Option<(u32, u32)>,
+) {
     if IN_ALLOC > 0 || IGNORE.contains(&pc) {
         return;
     }
@@ -288,6 +337,7 @@ unsafe fn report(write: bool, addr: u32, size: u32, pc: u32, kind: u8, note: &st
                 if note.is_empty() { "" } else { " " },
                 note
             );
+            print_detail(addr, range);
         }
     }
     if HALT && !soft {
@@ -308,12 +358,195 @@ unsafe fn owner_of(addr: u32) -> String {
     String::new()
 }
 
+// ---- report detail (wiki EMU-3074) ---------------------------------------------------------
+
+/// Region of one byte, for `range:` lists and free reports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Label {
+    Ok,
+    Kind(u8),
+    /// shadow-addressable byte of another live block
+    Block(u32),
+    /// free pool memory inside the range of a freed block
+    Freed(u32),
+}
+
+fn region_name(k: u8) -> &'static str {
+    match k {
+        K_TAIL => "past-requested",
+        _ => kind_name(k),
+    }
+}
+
+impl Label {
+    fn name(self) -> String {
+        match self {
+            Label::Ok => "ok".into(),
+            Label::Kind(k) => region_name(k).into(),
+            Label::Block(s) => format!("block#{}", s),
+            Label::Freed(s) => format!("freed#{}", s),
+        }
+    }
+}
+
+unsafe fn shadow_at(b: u32) -> u8 {
+    let cfg = CFG.as_ref().unwrap_unchecked();
+    if in_ram(b) {
+        SHADOW[(b - cfg.ram_base) as usize]
+    } else {
+        K_OK
+    }
+}
+
+/// live block whose range contains `b`
+unsafe fn live_containing(b: u32) -> Option<usize> {
+    LIVE.values().copied().find(|&i| b >= BLOCKS[i].a && b < BLOCKS[i].b)
+}
+
+/// most recently freed block whose range contains `b`
+unsafe fn freed_containing(b: u32) -> Option<usize> {
+    (0..BLOCKS.len()).rev().find(|&i| BLOCKS[i].free_seq != 0 && b >= BLOCKS[i].a && b < BLOCKS[i].b)
+}
+
+/// `own` = the block the access belongs to (its bytes are `ok`, not `block#`)
+unsafe fn label_of(b: u32, own: Option<usize>) -> Label {
+    let k = shadow_at(b);
+    if k == K_OK {
+        match live_containing(b) {
+            Some(i) if Some(i) != own => Label::Block(BLOCKS[i].seq),
+            _ => Label::Ok,
+        }
+    } else if k == K_FREE {
+        match freed_containing(b) {
+            Some(i) => Label::Freed(BLOCKS[i].seq),
+            None => Label::Kind(k),
+        }
+    } else {
+        Label::Kind(k)
+    }
+}
+
+/// The owning block if `addr` is inside one (live first, then the latest freed), else the
+/// closest allocated-or-freed block (ties: the block below wins; then live, then latest).
+unsafe fn nearest_block(addr: u32) -> Option<usize> {
+    if let Some(i) = live_containing(addr) {
+        return Some(i);
+    }
+    if let Some(i) = freed_containing(addr) {
+        return Some(i);
+    }
+    let mut best: Option<(u32, u8, usize)> = None; // (distance, 0 = below / 1 = above, index)
+    for (i, blk) in BLOCKS.iter().enumerate() {
+        let (d, side) = if addr >= blk.b { (addr - blk.b, 0u8) } else { (blk.a - addr, 1u8) };
+        let better = match best {
+            None => true,
+            Some((bd, bs, bi)) => {
+                (d, side) < (bd, bs)
+                    || ((d, side) == (bd, bs)
+                        && ((blk.free_seq == 0) as u8, i) > ((BLOCKS[bi].free_seq == 0) as u8, bi))
+            }
+        };
+        if better {
+            best = Some((d, side, i));
+        }
+    }
+    best.map(|(_, _, i)| i)
+}
+
+/// `block:` and `freed:` lines for the block nearest to `addr`
+unsafe fn print_block(addr: u32) {
+    let i = match nearest_block(addr) {
+        Some(i) => i,
+        None => return,
+    };
+    let blk = BLOCKS[i];
+    let (n, rel) = if addr >= blk.b {
+        (addr - blk.b, "past")
+    } else if addr < blk.a {
+        (blk.a - addr, "before")
+    } else {
+        (addr - blk.a, "inside")
+    };
+    eprintln!(
+        "==ASAN==   block: {:#010x} is {} bytes {} the {}-byte block [{:#010x},{:#010x}) (requested {}) alloc #{} lr={:#x}",
+        addr,
+        n,
+        rel,
+        blk.b - blk.a,
+        blk.a,
+        blk.b,
+        blk.req,
+        blk.seq,
+        blk.lr
+    );
+    if blk.free_seq != 0 {
+        eprintln!("==ASAN==   freed: free #{} lr={:#x}", blk.free_seq, blk.free_lr);
+    }
+}
+
+/// `range:` line: every region the access [start, start+n) crosses, in address order
+unsafe fn print_range(start: u32, n: u32) {
+    let own = live_containing(start);
+    let mut parts: Vec<(Label, u32)> = Vec::new();
+    let mut poisoned = 0u32;
+    for j in 0..n {
+        let b = start.wrapping_add(j);
+        let l = label_of(b, own);
+        if shadow_at(b) != K_OK {
+            poisoned += 1;
+        }
+        match parts.last_mut() {
+            Some((pl, c)) if *pl == l => *c += 1,
+            _ => parts.push((l, 1)),
+        }
+    }
+    let list: Vec<String> = parts.iter().map(|(l, c)| format!("{} {}", l.name(), c)).collect();
+    eprintln!(
+        "==ASAN==   range: [{:#010x},{:#010x}) {} bytes, {} poisoned: {}",
+        start,
+        start.wrapping_add(n),
+        n,
+        poisoned,
+        list.join(", ")
+    );
+}
+
+unsafe fn print_detail(addr: u32, range: Option<(u32, u32)>) {
+    print_block(addr);
+    if let Some((start, n)) = range {
+        print_range(start, n);
+    }
+}
+
+/// Called by the rewriter for every bl/blx it emits.
+pub unsafe fn note_ret_site(rewritten: u32, guest_ret: u32) {
+    if ENABLED {
+        RET_SITES.insert(rewritten & !1, guest_ret);
+    }
+}
+
+/// Guest return address (Thumb bit cleared) for a firmware LR value seen at a hook.
+unsafe fn guest_lr(lr: u32) -> u32 {
+    if let Some(&r) = RET_SITES.get(&(lr & !1)) {
+        return r;
+    }
+    let rc = crate::engine::RECOMPILED_CODE;
+    if (lr & !1) >= rc && rc != 0 {
+        // fall back to the call site the rewriter logged, plus its length
+        let site = caller_pc(lr);
+        let hw = ptr::read_volatile(site as *const u16) as u32;
+        site + if (hw >> 11) >= 0x1d { 4 } else { 2 }
+    } else {
+        lr & !1
+    }
+}
+
 /// Called from the Thumb fast path when an access needs a full check.
 pub unsafe extern "aapcs" fn slow_check(addr: u32, size: u32, site: u32) {
     let cfg = CFG.as_ref().unwrap_unchecked();
     let s = match SITES.get(&(site & !1)) {
         Some(s) => *s,
-        None => Site { pc: site, size, write: false },
+        None => Site { pc: site, size, write: false, multi: false },
     };
     for i in 0..size {
         let b = addr.wrapping_add(i);
@@ -322,7 +555,8 @@ pub unsafe extern "aapcs" fn slow_check(addr: u32, size: u32, site: u32) {
         }
         let k = SHADOW[(b - cfg.ram_base) as usize];
         if k != K_OK {
-            report(s.write, b, size, s.pc, k, "");
+            let range = if s.multi { Some((addr, size)) } else { None };
+            report(s.write, b, size, s.pc, k, "", range);
             return;
         }
     }
@@ -355,7 +589,7 @@ unsafe fn check_range(write: bool, addr: u32, n: u32, pc: u32, op: MemOp) {
             MemOp::Set { dst, n } => format!("(memset dst={:#x} n={})", dst, n),
         };
         let note = format!("{} off={:#x}", note, b - addr);
-        report(write, b, n, pc, sh[i], &note);
+        report(write, b, n, pc, sh[i], &note, Some((addr, n)));
     }
 }
 
@@ -403,10 +637,44 @@ unsafe fn rd32(a: u32) -> u32 {
     ptr::read_volatile(a as *const u32)
 }
 
-unsafe extern "aapcs" fn alloc_entry_hook(pool: u32, n: u32) {
+// no-return hook shell: the firmware LR is at [r9, #4] (see memcpy_shim)
+#[naked]
+unsafe extern "aapcs" fn alloc_entry_shim() {
+    asm!("ldr r2, [r9, #4]", "b {f}", f = sym alloc_entry_hook, options(noreturn));
+}
+
+#[naked]
+unsafe extern "aapcs" fn free_entry_shim() {
+    asm!("ldr r2, [r9, #4]", "b {f}", f = sym free_entry_hook, options(noreturn));
+}
+
+unsafe extern "aapcs" fn alloc_entry_hook(pool: u32, n: u32, lr: u32) {
     IN_ALLOC += 1;
     PENDING_POOL = pool;
     PENDING_REQ = n;
+    PENDING_LR = guest_lr(lr);
+}
+
+/// Record a block returned to the firmware (`a`, `b` = range shown in reports).
+unsafe fn track_alloc(user: u32, a: u32, b: u32, req: u32, lr: u32) {
+    ALLOC_SEQ += 1;
+    if BLOCKS.len() < MAX_BLOCKS {
+        LIVE.insert(user, BLOCKS.len());
+        BLOCKS.push(Block { seq: ALLOC_SEQ, a, b, user, req, lr, free_seq: 0, free_lr: 0 });
+    }
+}
+
+/// Mark a live block freed; false if `user` is not a live block.
+unsafe fn track_free(user: u32, lr: u32) -> bool {
+    match LIVE.remove(&user) {
+        Some(i) => {
+            FREE_SEQ += 1;
+            BLOCKS[i].free_seq = FREE_SEQ;
+            BLOCKS[i].free_lr = lr;
+            true
+        }
+        None => false,
+    }
 }
 
 unsafe extern "aapcs" fn alloc_exit_hook(ret: u32) {
@@ -417,11 +685,20 @@ unsafe extern "aapcs" fn alloc_exit_hook(ret: u32) {
     POOLS.entry(PENDING_POOL).or_insert(PENDING_FAMILY);
     if ret != 0 {
         REQ.insert(ret, PENDING_REQ);
+        // the allocator's block header {size incl. header, next} sits right before the pointer
+        let hdr = ret.wrapping_sub(8);
+        let bsz = if in_ram(hdr) && ret % 4 == 0 { rd32(hdr) } else { 0 };
+        let end = if bsz >= 8 && in_ram(hdr.wrapping_add(bsz - 1)) { hdr + bsz } else { ret };
+        track_alloc(ret, hdr, end, PENDING_REQ, PENDING_LR);
     }
     resync(PENDING_POOL, "alloc");
 }
 
-unsafe extern "aapcs" fn free_entry_hook(pool: u32, p: u32) {
+unsafe extern "aapcs" fn free_entry_hook(pool: u32, p: u32, lr: u32) {
+    let lr = guest_lr(lr);
+    if p != 0 {
+        track_free(p, lr);
+    }
     IN_ALLOC += 1;
     PENDING_POOL = pool;
     REQ.remove(&p);
@@ -639,6 +916,7 @@ pub unsafe fn emit_check(
     let write;
     let size;
     let ea;
+    let multi = is(ARM_INS_LDM) || is(ARM_INS_LDMDB) || is(ARM_INS_STM) || is(ARM_INS_STMDB);
     if is(ARM_INS_LDM) || is(ARM_INS_LDMDB) || is(ARM_INS_STM) || is(ARM_INS_STMDB) {
         write = is(ARM_INS_STM) || is(ARM_INS_STMDB);
         let base = match ops.get(0).map(|o| o.op_type.clone()) {
@@ -795,7 +1073,7 @@ pub unsafe fn emit_check(
     }
     out.extend_from_slice(&body);
     ptr::copy_nonoverlapping(out.as_ptr(), top as *mut u8, out.len());
-    SITES.insert(bl_at + 4, Site { pc: addr, size, write });
+    SITES.insert(bl_at + 4, Site { pc: addr, size, write, multi });
     N_INSTR += 1;
     out.len() as u32
 }
