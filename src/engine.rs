@@ -1744,6 +1744,11 @@ pub unsafe fn start_execution(entry_point: u32, input: &[u8]) -> u32 {
         in(reg) harness::EMU_SP,
         in("r1") REWRITE_FN_PTR,
         out("r0") ret);
+    // a hard sanitizer report is a crash however the run ended (timeout via the branch limit or
+    // SIGALRM, or another ok exit); same rule as the Khost fork (wiki EMU-3506)
+    if (ret == 0 || ret == 3) && crate::asan::hard_hits() > 0 {
+        return 1;
+    }
     ret
 }
 

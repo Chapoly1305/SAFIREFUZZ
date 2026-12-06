@@ -1077,6 +1077,15 @@ pub unsafe extern "aapcs" fn exit_hook_crash() {
     )
 }
 
+/// Hard reports of the current execution (0 when the sanitizer is off).
+pub unsafe fn hard_hits() -> u32 {
+    if ENABLED {
+        HARD_HITS
+    } else {
+        0
+    }
+}
+
 /// Harness exit hook: final pool check, then crash if any hard violation was seen.
 pub unsafe fn on_exit() {
     if ENABLED {
